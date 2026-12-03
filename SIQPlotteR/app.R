@@ -899,8 +899,11 @@ ui <- fluidPage(
         c("Alias"),
         selected = "Alias"
       ),
+      checkboxInput("singleTarget",
+                    "Assume single target",
+                    value=F),
       checkboxGroupInput(
-        inputId = "CollapseTypes", 
+        inputId = "CollapseTypes",
         label = "how to treat Type(s):",
         choices = c("collapse TDs" = "collapseTD", "split TINS" = "splitTINS" , "split nickase DELs" = "splitDELS", "split DELINS" = "splitDELINS"),
         inline = T
@@ -908,9 +911,6 @@ ui <- fluidPage(
       checkboxInput("facet_wrap",
                     "Separate targets",
                     value=T),
-      checkboxInput("singleTarget",
-                    "Assume single target",
-                    value=F),
       uiOutput("minEvents"),
       radioButtons(
         "minReadsOn",
