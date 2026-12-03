@@ -128,6 +128,15 @@ siq_version <- function(version_file = "VERSION"){
 }
 SIQ_VERSION <- siq_version()
 
+## "Assume single target": give every row the same Subject, returning a copy so the loaded data
+## stays intact. Samples that share a name across targets then count as one sample.
+apply_single_target <- function(df, enabled, name = "Single target"){
+  if(isTRUE(enabled) && !is.null(df) && "Subject" %in% colnames(df)){
+    df$Subject = name
+  }
+  df
+}
+
 ## SIQ Amplicon DB
 ## Where the database lives is set per operating system in config.yml, which is not in git
 ## because it holds internal paths (see config.example.yml). Without it there is no Database tab.
@@ -899,6 +908,9 @@ ui <- fluidPage(
       checkboxInput("facet_wrap",
                     "Separate targets",
                     value=T),
+      checkboxInput("singleTarget",
+                    "Assume single target",
+                    value=F),
       uiOutput("minEvents"),
       radioButtons(
         "minReadsOn",
@@ -1731,7 +1743,12 @@ server <- function(input, output, session) {
 
   # ── end SIQ database tab ────────────────────────────────────────────────────
 
+  ## what the rest of the app works with: the loaded data plus the target override
   in_data <- reactive({
+    apply_single_target(loaded_data(), input$singleTarget)
+  })
+
+  loaded_data <- reactive({
     req(input$data_input)
     if(input$data_input == 1){
       el = exampleData
@@ -2009,7 +2026,7 @@ server <- function(input, output, session) {
             el$File = gsub(".assembled","",el$File)
             el$File = gsub(".fastq","",el$File)
             el$File = gsub(".extendedFrags","",el$File)
-            return (el)
+            return (apply_single_target(el, input$singleTarget))
           }
         }
       }
@@ -4345,6 +4362,13 @@ server <- function(input, output, session) {
     grid.arrange(grobs=plots, ncol=1)
   })
   
+  ## the target selection to bring back when "Assume single target" is unchecked again;
+  ## the priority makes sure it is stored before the picker is replaced
+  subjectsBeforeSingle <- reactiveVal(NULL)
+  observeEvent(input$singleTarget, {
+    if(input$singleTarget) subjectsBeforeSingle(input$Subject)
+  }, priority = 10)
+
   observeEvent(
     rv$subjects,{
     choices = rv$subjects
@@ -4352,6 +4376,11 @@ server <- function(input, output, session) {
       selected = choices
     } else{
       selected = choices[1]
+    }
+    previous = subjectsBeforeSingle()
+    if(!isTRUE(input$singleTarget) && !is.null(previous)){
+      if(all(previous %in% choices)) selected = previous
+      subjectsBeforeSingle(NULL)
     }
     print("updatePickerInput Subject")
     updatePickerInput(session, "Subject", choices = choices, selected = selected )
@@ -4372,9 +4401,10 @@ server <- function(input, output, session) {
   }
 
   ## ── Fires only when new data loads ──────────────────────────────────────────
-  observeEvent(in_data(), {
+  ## watches loaded_data so that "Assume single target" does not reset these choices
+  observeEvent(loaded_data(), {
     if(debug) print(paste("updateSelectInput","AliasColumn+GroupColumn on data load"))
-    df = in_data()
+    df = loaded_data()
     currentCols   = colnames(df)
     isMusicScreen = "music_screen" %in% currentCols
     colNamesChar  = colnames(df[, sapply(df, is.character)])
