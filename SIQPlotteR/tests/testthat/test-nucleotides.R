@@ -86,6 +86,13 @@ test_that("nucleotide_layout widens the figure and gives every position the same
   expect_equal(sum(layout$widths), layout$width)
   ## never narrower than asked for, never widened beyond the maximum
   expect_equal(nucleotide_layout(c(21, 21), 150, 1000)$width, 1000)
-  expect_equal(nucleotide_layout(c(2000, 2000), 150, 1000)$width, 5000)
-  expect_equal(nucleotide_layout(c(2000, 2000), 150, 6000)$width, 6000)
+  expect_equal(nucleotide_layout(c(600, 600), 150, 1000)$width, 5000)
+  expect_equal(nucleotide_layout(c(21, 21), 150, 6000)$width, 6000)
+})
+
+test_that("nucleotide_layout does not widen when the letters would not fit anyway", {
+  expect_null(nucleotide_layout(c(2000, 2000), 150, 1000))
+  ## boxes need more room than letters alone
+  expect_false(is.null(nucleotide_layout(c(700, 700), 150, 1000, letter_width = 0.65)))
+  expect_null(nucleotide_layout(c(700, 700), 150, 1000, letter_width = 0.8))
 })

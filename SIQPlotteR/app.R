@@ -209,11 +209,13 @@ positions_on_axis <- function(counts, position, limits = NULL){
 ## Size of the two HeatmapEnds plots with nucleotides. Every position gets the same room in both, so
 ## their widths follow their number of positions. The total is made wide enough for readable (7 pt)
 ## letters, up to max_width, and is never narrower than asked for. letter_width is the room one
-## letter needs relative to its font size
+## letter needs relative to its font size. NULL when the letters would still be under 5 pt, as there
+## is no point in widening then
 nucleotide_layout <- function(n_positions, label_width, width, letter_width = 0.65, max_width = 5000){
   needed = ceiling((2 * label_width + sum(n_positions) * 7 * letter_width) / 100) * 100
   width = max(width, min(needed, max_width))
   per_position = max(1, width - 2 * label_width) / sum(n_positions)
+  if(per_position / letter_width < 4.99) return(NULL)
   list(width = width, widths = label_width + n_positions * per_position, per_position = per_position)
 }
 
@@ -862,7 +864,7 @@ ui <- fluidPage(
         checkboxInput("HeatmapEnds_nucleotides", "Show every position with its nucleotide", value = TRUE),
         conditionalPanel(
           condition = "input.HeatmapEnds_nucleotides",
-          checkboxInput("HeatmapEnds_nucleotide_colours", "Colour the nucleotides (IGV colours)", value = FALSE)
+          checkboxInput("HeatmapEnds_nucleotide_colours", "Colour the nucleotides (IGV colours)", value = TRUE)
         ),
         checkboxInput("HeatmapEnds_target_sites", "Mark the target sites", value = TRUE),
         radioButtons("HeatmapEnds_gradient",
@@ -2665,7 +2667,8 @@ server <- function(input, output, session) {
     }
   })
   
-  ##size of HeatmapEnds with nucleotides, NULL when switched off or without any reference sequence
+  ##size of HeatmapEnds with nucleotides, NULL when switched off, without any reference sequence or
+  ##when the letters do not fit
   heatmap_end_layout <- reactive({
     if(!isTRUE(input$HeatmapEnds_nucleotides)) return(NULL)
     data = heatmapEndData_data()
@@ -2679,8 +2682,8 @@ server <- function(input, output, session) {
                     positions_on_axis(data[[2]], "delRelativeEndTD", heatmap_end_limits()))
     ##boxes need a bit more room than letters alone
     letter_width = if(isTRUE(input$HeatmapEnds_nucleotide_colours)) 0.8 else 0.65
-    c(nucleotide_layout(n_positions, label_width, input$plotWidth, letter_width),
-      list(letter_width = letter_width, font = font))
+    layout = nucleotide_layout(n_positions, label_width, input$plotWidth, letter_width)
+    if(!is.null(layout)) c(layout, list(letter_width = letter_width, font = font))
   })
   
   ##a dashed line at every target site, labelled in some extra room above the top row
@@ -2808,16 +2811,15 @@ server <- function(input, output, session) {
       if(length(missing) > 0){
         notes = c(notes, paste("No single reference sequence in the data for:", paste(missing, collapse = ", ")))
       }
+      if(is.null(layout) && any(counts1$Subject %in% refs$Subject)){
+        notes = c(notes, "Nucleotides not shown, the positions do not fit.\n  Narrow the x-axis (Manual).")
+      }
     }
     if(!is.null(layout)){
       plot1 = add_nucleotides(plot1, nucleotide_labels(refs, counts1, "delRelativeStartTD", "left", limits),
                               limits, layout)
       plot2 = add_nucleotides(plot2, nucleotide_labels(refs, counts2, "delRelativeEndTD", "right", limits),
                               limits, layout)
-      if(layout$per_position / layout$letter_width < 4.99){
-        notes = c(notes, paste0("Nucleotides not shown, the positions do not fit.\n",
-                                "  Narrow the x-axis (Manual)."))
-      }
     } else if(!is.null(limits)){
       plot1 = plot1 + scale_x_continuous(limits = limits)
       plot2 = plot2 + scale_x_continuous(limits = limits)
