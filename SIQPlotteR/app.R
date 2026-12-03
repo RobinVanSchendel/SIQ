@@ -249,6 +249,47 @@ add_target_sites <- function(plot, markers, counts, row_column, font, plot_heigh
     geom_blank(data = markers, aes(y = label_top), inherit.aes = FALSE)
 }
 
+## The matrix of the Outcomes heatmap: a row per sample, a column per outcome, holding the log2
+## fraction compared to the controls, cut off at plus and minus limit. With several targets the row
+## names include the target
+outcome_heatmap_matrix <- function(data, limit){
+  df = data %>% ungroup() %>%
+    transmute(Subject = as.character(Subject), Alias = as.character(Alias), Outcome = as.character(Outcome),
+              value = pmin(pmax(log2fraction, -limit), limit)) %>%
+    distinct() %>%
+    spread(Outcome, value) %>%
+    as.data.frame()
+  values = as.matrix(df[, setdiff(colnames(df), c("Subject", "Alias")), drop = FALSE])
+  rownames(values) = if(length(unique(df$Subject)) > 1) paste(df$Subject, df$Alias) else df$Alias
+  values
+}
+
+## Distances for clustering the heatmap. Rows (or columns) without any value in common have no
+## distance, which hclust cannot handle: they count as far apart as the furthest pair
+heatmap_distance <- function(x){
+  distances = dist(x)
+  distances[is.na(distances)] = if(all(is.na(distances))) 0 else max(distances, na.rm = TRUE)
+  distances
+}
+
+## Margin of a heatmap, in text lines, that holds the longest of its labels at text size cex. At most
+## 45% of the plot size in pixels, so that room remains for the heatmap itself
+heatmap_margin <- function(labels, cex, size_pixels){
+  ##in lines of text, capitals and underscores are about 0.6 wide and other characters 0.45; two
+  ##lines are spare. A line is at most 14.4 pixels
+  wide = nchar(labels) - nchar(gsub("[A-Z_]", "", labels))
+  wanted = ceiling(max(0, 0.45 * nchar(labels) + 0.15 * wide) * cex) + 2
+  max(5, min(wanted, floor(0.45 * size_pixels / 14.4)))
+}
+
+## Saves a base graphics drawing, such as heatmap.2, as a PDF of the size of the plot on screen
+save_drawing <- function(file, draw, width_pixels, height_pixels){
+  grDevices::pdf(file, width = width_pixels / 72, height = height_pixels / 72)
+  on.exit(grDevices::dev.off())
+  draw()
+  invisible(file)
+}
+
 ## The colours IGV uses for the nucleotides
 nucleotide_colours <- c(A = "#009600", C = "#0000FF", G = "#D17105", T = "#FF0000")
 
@@ -3205,6 +3246,9 @@ server <- function(input, output, session) {
     #req(filter_in_data())
     #req(input$Aliases)
     #req(outcomePlotData)
+    ##what is drawn below is what Download PDF saves, nothing of an earlier plot may remain
+    plotsForDownload$outcomes <- NULL
+    plotsForDownload$outcomeHeatmap <- NULL
     if(is.null(input$controls) | length(input$controls) == 0){
       as_ggplot(text_grob("Please select a control sample on the left", size = 15))
     }else{
@@ -3391,83 +3435,36 @@ server <- function(input, output, session) {
             facet_wrap(Subject ~ Outcome, scales = "free", ncol = input$OutcomeNrCols)+
             theme_object()+
             NULL
-          
+
+        plotsForDownload$outcomes <- list(volcano = plot)
         return(plot)
       } else if(input$typePlotOutcome=="heatmap"){
-        
-        #dataPlot1 = dataPlot1 %>% group_by(Subject) %>% 
-        #  complete(Alias, Outcome, fill = list(fraction = 0))
-        #dataPlot1 = dataPlot1 %>% group_by(Subject) %>% 
-         #   complete(Alias, Outcome)
-          ##perhaps this needs to be done in a different manner
-          #mutate(fraction = fraction + (min(fraction)/10))
-        
-        #get a readcount for each sample
-        #total_reads = total_reads()
-        #dataPlot1 = dplyr::left_join(dataPlot1, total_reads, by = c("Subject", "Alias"))
-        #add the total fraction of 1 read for that sample to the outcome
-        #dataPlot1 = dataPlot1 %>% mutate(fraction = ifelse(is.na(fraction),1/counts,fraction)) %>%
-        #  select(-counts)
-          
-        
-        ##get the log2 difference
-        #dataPlot1 = dataPlot1 %>% 
-         # group_by(Outcome) %>% 
-        #  mutate(meanControls = mean(fraction[Alias %in% input$controls], na.rm = T)) %>% 
-        #  mutate(fraction = log2(fraction/meanControls)) %>%
-          ##get rid of that column again
-        #  select(-meanControls) %>%
-        #  as.data.frame()
-        
-        ##set a maximum and minimum for the log2
-        minimum = -input$heatmapLimits
-        maximum = input$heatmapLimits
-        dataPlot1 = dataPlot1 %>% mutate(log2fraction = ifelse(log2fraction < minimum,
-                                         minimum, log2fraction))
-        dataPlot1 = dataPlot1 %>% mutate(log2fraction = ifelse(log2fraction > maximum,
-                                                           maximum, log2fraction))
-          
-        
-        nrSubject = length(unique(dataPlot1$Subject))
-        
-        col_names = c("Alias", "Outcome", "log2fraction" )
-        if(nrSubject >1 ){
-          col_names = c(colnames, "Subject")
-        }
-        
-        df = dataPlot1 %>%
-          select_at(col_names) %>%
-          spread(Outcome,log2fraction) %>%
-          as.data.frame()
-        
-        if(nrSubject == 1){
-          rownames(df) = df[["Alias"]]
-        } else{
-          rownames(df) = paste(df[["Subject"]],df[["Alias"]])
-        }
-        #remove two columns
-        df = df[,-1]
-        df = df[,-1]
-        
-        df = as.matrix(df)
-        #df[is.na(df)] <- 0
+        values = outcome_heatmap_matrix(dataPlot1, input$heatmapLimits)
+        validate(need(nrow(values) >= 2 && ncol(values) >= 2,
+                      "A heatmap needs at least two samples and two outcomes."))
         scale = "none"
         if(input$OutcomePCAScale){
           #is that useful?
           scale = "row"
         }
-        plot = heatmap.2(as.matrix(df), trace = "none",
-                  col=rev(RdBu(100)),
-                  scale = scale,
-                  cexRow = input$OutcomeSize/4,
-                  cexCol = input$OutcomeSize/4,
-                  margins=c(12,12),
-                  na.color = "black"
-                  #cexRow = 0.5,
-                  #cexCol = 0.5,
-                  #scale = "row"
-                  )
-        return(plot)
+        cex = input$OutcomeSize/4
+        ##room for the column names below and the row names on the right
+        margins = c(heatmap_margin(colnames(values), cex, input$plotHeight),
+                    heatmap_margin(rownames(values), cex, input$plotWidth))
+        ##base graphics, so keep the drawing itself for the PDF download
+        draw = function(){
+          heatmap.2(values, trace = "none",
+                    col = rev(colorRampPalette(brewer.pal(11, "RdBu"))(100)),
+                    distfun = heatmap_distance,
+                    scale = scale,
+                    cexRow = cex,
+                    cexCol = cex,
+                    margins = margins,
+                    na.color = "black")
+        }
+        plot = draw()
+        plotsForDownload$outcomeHeatmap <- draw
+        return(invisible(plot))
       }else if(input$typePlotOutcome=="pca"){
         if(length(unique(dataPlot1$Subject))>1){
           dataPlot1 = dataPlot1 %>% mutate(Outcome = paste(Outcome, Subject))
@@ -4017,7 +4014,9 @@ server <- function(input, output, session) {
   output$exportOutcome = downloadHandler(
     filename = function() {export_filename("plotsOutcome.pdf")},
     content = function(file) {
-      if(!is.null(plotsForDownload$outcomes)){
+      if(!is.null(plotsForDownload$outcomeHeatmap)){
+        save_drawing(file, plotsForDownload$outcomeHeatmap, input$plotWidth, input$plotHeight)
+      } else if(!is.null(plotsForDownload$outcomes)){
         nrow = length(plotsForDownload$outcomes)
         ncol = 1
         height = nrow*input$plotHeight/72
