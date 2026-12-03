@@ -100,22 +100,37 @@ test_that("nucleotide_layout does not widen when the letters would not fit anywa
 suppressMessages(library(ggplot2))
 add_target_sites <- load_app_function("add_target_sites")
 
-test_that("the target site lines stop at the top row and leave room for their labels", {
-  ## target a has 3 rows, target b has 1
-  counts <- data.frame(Subject = c("a", "a", "a", "b"), Alias = c("x", "y", "z", "x"),
-                       pos = 0:3, fraction = 1)
-  markers <- data.frame(Subject = c("a", "b"), x = 0.5, label = "0")
+## builds a plot with one panel per target, each with the given number of rows
+build_sites <- function(n_rows, plot_height){
+  counts <- do.call(rbind, lapply(names(n_rows), function(subject){
+    data.frame(Subject = subject, Alias = sprintf("%s%02d", subject, seq_len(n_rows[[subject]])),
+               pos = 0, fraction = 1)
+  }))
+  markers <- data.frame(Subject = names(n_rows), x = 0.5, label = "0")
   plot <- ggplot(counts, aes(x = pos, y = Alias, fill = fraction)) + geom_tile() +
     facet_wrap(Subject ~ ., ncol = 1, scales = "free")
-  built <- ggplot_build(add_target_sites(plot, markers, counts, "Alias", 12, 600))
-  segments <- built$data[[2]]
-  expect_equal(as.numeric(segments$yend), c(3.5, 1.5))
-  ## the panel reaches from 0.6 below the first row to some room above the line
-  for(panel in 1:2){
-    range_y <- built$layout$panel_params[[panel]]$y.range
-    rows <- c(3, 1)[panel]
-    expect_equal(range_y[1], 0.4)
-    room <- (12 + 4) * 3 / ((600 - 60) / 2 - 60 - 16)
-    expect_equal(range_y[2], rows + 0.6 + room)
-  }
+  ggplot_build(add_target_sites(plot, markers, counts, "Alias", 12, plot_height))
+}
+
+## the part of a panel above the line, which is where the label goes
+above_line <- function(built, panel){
+  range_y <- built$layout$panel_params[[panel]]$y.range
+  top <- built$data[[2]]$yend[panel]
+  (range_y[2] - as.numeric(top)) / diff(range_y)
+}
+
+test_that("the target site lines stop at the top row", {
+  built <- build_sites(c(a = 3, b = 1), 600)
+  expect_equal(as.numeric(built$data[[2]]$yend), c(3.5, 1.5))
+  expect_equal(built$layout$panel_params[[1]]$y.range[1], 0.4)
+})
+
+test_that("every panel gets room for its label according to its own number of rows", {
+  ## six panels of very different sizes: all keep half of their height for the label, a panel with
+  ## one row is not stretched to suit the one with twenty
+  built <- build_sites(c(a = 1, b = 20, c = 1, d = 3, e = 1, f = 9), 600)
+  for(panel in 1:6) expect_equal(above_line(built, panel), 0.5)
+  expect_equal(built$layout$panel_params[[1]]$y.range, c(0.4, 2.6))
+  ## one tall panel needs only a small share
+  expect_equal(above_line(build_sites(c(a = 22), 600), 1), (12 + 4) / (600 - 60 - 60))
 })

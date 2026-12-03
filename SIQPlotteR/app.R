@@ -220,7 +220,8 @@ nucleotide_layout <- function(n_positions, label_width, width, letter_width = 0.
 }
 
 ## A dashed line at every target site, with its position above it. The lines stop at the top row and
-## some room is made above that row for the labels
+## room is made above that row for the labels. That room is set per panel, as panels have their own
+## number of rows
 add_target_sites <- function(plot, markers, counts, row_column, font, plot_height){
   if(nrow(markers) == 0) return(plot)
   label = geom_text(data = markers, aes(x = x, label = label), y = Inf, inherit.aes = FALSE,
@@ -232,15 +233,20 @@ add_target_sites <- function(plot, markers, counts, row_column, font, plot_heigh
   }
   rows = tapply(as.character(counts[[row_column]]), as.character(counts$Subject),
                 function(x) length(unique(x)))
-  markers$top = as.numeric(rows[as.character(markers$Subject)]) + 0.5
-  ##estimated height of one panel, without its title and x axis
-  panel_height = (plot_height - 60) / length(rows) - 60
-  room = (font + 4) * max(rows) / max(20, panel_height - font - 4)
+  n_rows = as.numeric(rows[as.character(markers$Subject)])
+  markers$top = n_rows + 0.5
+  ##estimated height of one panel, without its title and x axis, and the share of it that the
+  ##label needs (at most half)
+  panel_height = max(1, (plot_height - 60) / length(rows) - 60)
+  share = min(0.5, (font + 4) / panel_height)
+  ##where the panel has to reach for that, in rows; a panel starts 0.4 above 0
+  markers$label_top = markers$top + share / (1 - share) * (n_rows + 0.1)
   plot +
     geom_segment(data = markers, aes(x = x, xend = x, y = -Inf, yend = top), inherit.aes = FALSE,
                  linetype = "dashed", colour = "darkorange") +
     label +
-    scale_y_discrete(expand = expansion(add = c(0.6, 0.6 + room)))
+    ##draws nothing, but makes the axis of its panel reach this far
+    geom_blank(data = markers, aes(y = label_top), inherit.aes = FALSE)
 }
 
 ## The colours IGV uses for the nucleotides
