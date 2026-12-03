@@ -163,9 +163,71 @@ nucleotide_labels <- function(refs, counts, position, side, limits = NULL){
   bind_rows(labels)
 }
 
+## The presumed target sites per target, as positions on the HeatmapEnds x axis: 0 and, where the
+## reference rows (WT without reads) point elsewhere, such as a second nick at +49, those positions
+target_sites <- function(df){
+  if(is.null(df) || !"Subject" %in% colnames(df)){
+    return(data.frame(Subject = character(0), site = numeric(0)))
+  }
+  sites = data.frame(Subject = unique(as.character(df$Subject)), site = 0)
+  if(all(c("countEvents", "Type") %in% colnames(df))){
+    ref = df %>% ungroup() %>% filter(countEvents == 0, Type %in% c("WT", "Reference"))
+    for(column in intersect(c("delRelativeStart", "delRelativeEnd"), colnames(ref))){
+      sites = rbind(sites, data.frame(Subject = as.character(ref$Subject), site = as.numeric(ref[[column]])))
+    }
+  }
+  sites %>% filter(!is.na(site)) %>% distinct() %>% arrange(Subject, site)
+}
+
+## Where to draw the target sites in a HeatmapEnds plot. A site is a junction between two
+## nucleotides: in the left plot position p shows the nucleotide before junction p, so the site is
+## half a position to the right; in the right plot it is half a position to the left. Only sites
+## within the shown positions are kept
+site_markers <- function(sites, counts, position, side, limits = NULL){
+  markers = lapply(unique(as.character(counts$Subject)), function(subject){
+    range_x = if(is.null(limits)) counts[[position]][counts$Subject == subject] else limits
+    range_x = range_x[!is.na(range_x)]
+    if(length(range_x) == 0) return(NULL)
+    site = sites$site[sites$Subject == subject]
+    x = site + (if(side == "left") 0.5 else -0.5)
+    inside = x >= min(range_x) - 0.5 & x <= max(range_x) + 0.5
+    data.frame(Subject = rep(subject, sum(inside)), x = x[inside],
+               label = ifelse(site[inside] > 0, paste0("+", site[inside]), as.character(site[inside])))
+  })
+  bind_rows(markers)
+}
+
+## Number of positions along a HeatmapEnds x axis: that of limits when given, otherwise that of the
+## target with the widest range
+positions_on_axis <- function(counts, position, limits = NULL){
+  if(!is.null(limits)) return(diff(limits) + 1)
+  spans = tapply(counts[[position]], as.character(counts$Subject),
+                 function(x) diff(range(x, na.rm = TRUE)) + 1)
+  max(1, spans)
+}
+
+## Size of the two HeatmapEnds plots with nucleotides. Every position gets the same room in both, so
+## their widths follow their number of positions. The total is made wide enough for readable (7 pt)
+## letters, up to max_width, and is never narrower than asked for. letter_width is the room one
+## letter needs relative to its font size
+nucleotide_layout <- function(n_positions, label_width, width, letter_width = 0.65, max_width = 5000){
+  needed = ceiling((2 * label_width + sum(n_positions) * 7 * letter_width) / 100) * 100
+  width = max(width, min(needed, max_width))
+  per_position = max(1, width - 2 * label_width) / sum(n_positions)
+  list(width = width, widths = label_width + n_positions * per_position, per_position = per_position)
+}
+
+## The colours IGV uses for the nucleotides
+nucleotide_colours <- c(A = "#009600", C = "#0000FF", G = "#D17105", T = "#FF0000")
+
+## Date and time as used in the names of downloads, in Dutch time (the server clock is on UTC)
+export_timestamp <- function(time = Sys.time()){
+  format(time, "%Y%m%d_%H%M%S", tz = "Europe/Amsterdam")
+}
+
 ## File name of an export, starting with date and time: 20261203_143806_plotsTornado.pdf
 export_filename <- function(name, time = Sys.time()){
-  paste0(format(time, "%Y%m%d_%H%M%S_"), name)
+  paste0(export_timestamp(time), "_", name)
 }
 
 ## A plot on screen is a png of at most 32767 pixels high (more fails with a cairo error), and
@@ -797,7 +859,12 @@ ui <- fluidPage(
                     max = 500,
                     value = c(-100,100),
                     step = 5),
-        checkboxInput("HeatmapEnds_nucleotides", "Show every position with its nucleotide", value = FALSE),
+        checkboxInput("HeatmapEnds_nucleotides", "Show every position with its nucleotide", value = TRUE),
+        conditionalPanel(
+          condition = "input.HeatmapEnds_nucleotides",
+          checkboxInput("HeatmapEnds_nucleotide_colours", "Colour the nucleotides (IGV colours)", value = FALSE)
+        ),
+        checkboxInput("HeatmapEnds_target_sites", "Mark the target sites", value = TRUE),
         radioButtons("HeatmapEnds_gradient",
                      "Select color gradient:",
                      c("white, black, red",
@@ -1457,7 +1524,7 @@ server <- function(input, output, session) {
   })
 
   output$downloadAllData <- downloadHandler(
-    filename = function() paste0("SIQPlotteR_data_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".csv"),
+    filename = function() paste0("SIQPlotteR_data_", export_timestamp(), ".csv"),
     content  = function(file) {
       req(filter_in_data())
       el = filter_in_data()
@@ -2592,60 +2659,93 @@ server <- function(input, output, session) {
   })
   
   
-  ##HeatmapEnds with a tick at every position and, where there is room for them, the nucleotides
-  ##of each target under the ticks of its panel
-  add_nucleotides <- function(plot1, plot2, counts1, counts2, row_column, limits){
-    refs = reference_sequences(in_data())
-    subjects = unique(as.character(c(counts1$Subject, counts2$Subject)))
-    labels1 = nucleotide_labels(refs, counts1, "delRelativeStartTD", "left", limits)
-    labels2 = nucleotide_labels(refs, counts2, "delRelativeEndTD", "right", limits)
-    notes = character(0)
-    missing = setdiff(subjects, refs$Subject)
-    if(length(missing) > 0){
-      notes = paste("No single reference sequence in the data for:", paste(missing, collapse = ", "))
+  heatmap_end_limits <- reactive({
+    if(identical(input$HeatmapEnds_set_xaxis, "Manual")){
+      c(input$HeatmapEnds_Xaxis[1], input$HeatmapEnds_Xaxis[2])
     }
-
-    ##the room per position, estimated in pixels from the plot size
+  })
+  
+  ##size of HeatmapEnds with nucleotides, NULL when switched off or without any reference sequence
+  heatmap_end_layout <- reactive({
+    if(!isTRUE(input$HeatmapEnds_nucleotides)) return(NULL)
+    data = heatmapEndData_data()
+    refs = reference_sequences(in_data())
+    if(!any(as.character(data[[1]]$Subject) %in% refs$Subject)) return(NULL)
+    ##the room next to the positions (row names, legend), estimated in pixels
     font = if(is.null(input$theme_font)) 12 else input$theme_font
-    rows = unique(as.character(counts1[[row_column]]))
+    rows = unique(as.character(data[[1]][[data$row_column]]))
     label_width = max(nchar(rows), 1) * font * 0.5 + 110
+    n_positions = c(positions_on_axis(data[[1]], "delRelativeStartTD", heatmap_end_limits()),
+                    positions_on_axis(data[[2]], "delRelativeEndTD", heatmap_end_limits()))
+    ##boxes need a bit more room than letters alone
+    letter_width = if(isTRUE(input$HeatmapEnds_nucleotide_colours)) 0.8 else 0.65
+    c(nucleotide_layout(n_positions, label_width, input$plotWidth, letter_width),
+      list(letter_width = letter_width, font = font))
+  })
+  
+  ##a dashed line at every target site, labelled in some extra room above the top row
+  add_target_sites <- function(plot, markers, counts, row_column){
+    if(nrow(markers) == 0) return(plot)
+    font = if(is.null(input$theme_font)) 12 else input$theme_font
+    rows_per_panel = max(tapply(as.character(counts[[row_column]]), as.character(counts$Subject),
+                                function(x) length(unique(x))))
+    n_panels = length(unique(counts$Subject))
+    panel_height = (input$plotHeight - 80) / n_panels - 20
+    plot = plot +
+      geom_vline(data = markers, aes(xintercept = x), linetype = "dashed", colour = "darkorange") +
+      geom_text(data = markers, aes(x = x, label = label), y = Inf, inherit.aes = FALSE,
+                vjust = 1.2, colour = "darkorange3", fontface = "bold", size = font * 0.85 / .pt)
+    if(!is.numeric(counts[[row_column]])){
+      room = (font + 4) * rows_per_panel / max(20, panel_height - font - 4)
+      plot = plot + scale_y_discrete(expand = expansion(add = c(0.6, 0.6 + room)))
+    }
+    plot
+  }
+  
+  ##a tick at every position and, where there is room for them, the nucleotides of each target
+  ##under the ticks of its panel
+  add_nucleotides <- function(plot, labels, limits, layout){
+    per_position = layout$per_position
+    steps = c(5, 10, 20, 50, 100, 200, 500, 1000)
+    step = c(steps[steps * per_position >= 30], 1000)[1]
+    ##no expansion, so there is no tick without a position (and nucleotide) at either end
+    plot = plot + scale_x_continuous(
+      limits = if(!is.null(limits)) limits + c(-0.5, 0.5),
+      expand = c(0, 0),
+      breaks = if(per_position < 2) waiver() else function(lims) seq(ceiling(lims[1]), floor(lims[2])),
+      labels = if(per_position < 2) waiver() else function(b) ifelse(b %% step == 0, b, ""))
+    ##a monospace letter is about 0.6 of the font size wide
+    letter = min(layout$font, per_position / layout$letter_width)
+    if(letter < 4.99 || nrow(labels) == 0) return(plot)
     ##length of the axis ticks (ggplot default), the letters go below them
     tick = 2.75
-    ##each of the two plots has its own range of positions, so its own room
-    add = function(plot, counts, position, labels, side){
-      n_positions = if(!is.null(limits)) diff(limits) + 1 else
-        max(1, tapply(counts[[position]], as.character(counts$Subject), function(x) diff(range(x, na.rm = TRUE)) + 1))
-      per_position = max(1, input$plotWidth / 2 - label_width) / n_positions
-      steps = c(5, 10, 20, 50, 100, 200, 500, 1000)
-      step = c(steps[steps * per_position >= 30], 1000)[1]
-      plot = plot + scale_x_continuous(
-        limits = if(!is.null(limits)) limits + c(-0.5, 0.5),
-        breaks = function(lims) seq(ceiling(lims[1]), floor(lims[2])),
-        labels = function(b) ifelse(b %% step == 0, b, ""))
-      ##a monospace letter is about 0.6 of the font size wide
-      letter = min(font, per_position / 0.65)
-      note = NULL
-      if(letter < 5){
-        width = ceiling(2 * (n_positions * 5 * 0.65 + label_width) / 100) * 100
-        note = paste0(side, " plot: nucleotides not shown, ", n_positions, " positions do not fit.\n",
-                      "  Narrow the x-axis (Manual)",
-                      if(width <= 5000) paste0(" or make the plot ", width, " pixels wide"), ".")
-      } else if(nrow(labels) > 0){
-        ##drawn outside the panel, just under the ticks, with the position numbers moved below them.
-        ##vjust counts in letter heights, a capital being about 0.72 of the font size
+    boxes = isTRUE(input$HeatmapEnds_nucleotide_colours)
+    pad = if(boxes) min((per_position - 0.6 * letter) / 2, 0.2 * letter) else 0
+    ##a capital is about 0.72 of the font size high
+    height = 0.72 * letter + 2 * pad
+    ##drawn outside the panel, just under the ticks, with the position numbers moved below them.
+    ##vjust counts in heights of the letter or box
+    vjust = 1 + (tick + 1.5) / height
+    if(boxes){
+      ##one layer per nucleotide, as the fill scale is already used by the heatmap
+      for(base in unique(labels$base)){
         plot = plot +
-          geom_text(data = labels, aes(x = position, y = -Inf, label = base), inherit.aes = FALSE,
-                    vjust = 1 + (tick + 1.5) / (letter * 0.72), family = "mono", size = letter / .pt) +
-          coord_cartesian(clip = "off") +
-          theme(axis.text.x = element_text(margin = margin(t = letter + 4)))
+          geom_label(data = labels[labels$base == base, ], aes(x = position, y = -Inf, label = base),
+                     inherit.aes = FALSE, vjust = vjust, family = "mono", fontface = "bold",
+                     size = letter / .pt, colour = "white",
+                     fill = if(base %in% names(nucleotide_colours)) nucleotide_colours[[base]] else "grey50",
+                     label.padding = unit(pad, "pt"), label.r = unit(0, "pt"))
       }
-      list(plot = plot, note = note)
+    } else {
+      plot = plot +
+        geom_text(data = labels, aes(x = position, y = -Inf, label = base), inherit.aes = FALSE,
+                  vjust = vjust, family = "mono", size = letter / .pt)
     }
-    left = add(plot1, counts1, "delRelativeStartTD", labels1, "Left")
-    right = add(plot2, counts2, "delRelativeEndTD", labels2, "Right")
-    list(plot1 = left$plot, plot2 = right$plot, notes = c(notes, left$note, right$note))
+    plot +
+      coord_cartesian(clip = "off") +
+      theme(axis.text.x = element_text(margin = margin(t = height + tick + 4)))
   }
-
+  
   output$outcomeHeatmapEnd <- renderPlot({
     req(heatmapEndData_data())
     
@@ -2682,10 +2782,9 @@ server <- function(input, output, session) {
       plot2 = plot2 + facet_wrap(Subject ~., ncol = 1, scales = "free")
     }
     ##option to manually plot the x-axis
-    limits = NULL
+    limits = heatmap_end_limits()
     notes = character(0)
-    if(input$HeatmapEnds_set_xaxis == "Manual"){
-      limits = c(input$HeatmapEnds_Xaxis[1],input$HeatmapEnds_Xaxis[2])
+    if(!is.null(limits)){
       ##check if nothing is missing. Display a warning message if some data is missing
       nrows1 = counts1 %>% filter(delRelativeStartTD < limits[1] | delRelativeStartTD > limits[2]) %>% nrow()
       nrows2 = counts2 %>% filter(delRelativeEndTD < limits[1] | delRelativeEndTD > limits[2]) %>% nrow()
@@ -2695,22 +2794,44 @@ server <- function(input, output, session) {
         notes = paste("Some data is not displayed now, number of rows (",total_rows,")")
       }
     }
+    if(isTRUE(input$HeatmapEnds_target_sites)){
+      sites = target_sites(in_data())
+      plot1 = add_target_sites(plot1, site_markers(sites, counts1, "delRelativeStartTD", "left", limits),
+                               counts1, row_column)
+      plot2 = add_target_sites(plot2, site_markers(sites, counts2, "delRelativeEndTD", "right", limits),
+                               counts2, row_column)
+    }
+    layout = heatmap_end_layout()
     if(isTRUE(input$HeatmapEnds_nucleotides)){
-      added = add_nucleotides(plot1, plot2, counts1, counts2, row_column, limits)
-      plot1 = added$plot1
-      plot2 = added$plot2
-      notes = c(notes, added$notes)
+      refs = reference_sequences(in_data())
+      missing = setdiff(unique(as.character(c(counts1$Subject, counts2$Subject))), refs$Subject)
+      if(length(missing) > 0){
+        notes = c(notes, paste("No single reference sequence in the data for:", paste(missing, collapse = ", ")))
+      }
+    }
+    if(!is.null(layout)){
+      plot1 = add_nucleotides(plot1, nucleotide_labels(refs, counts1, "delRelativeStartTD", "left", limits),
+                              limits, layout)
+      plot2 = add_nucleotides(plot2, nucleotide_labels(refs, counts2, "delRelativeEndTD", "right", limits),
+                              limits, layout)
+      if(layout$per_position / layout$letter_width < 4.99){
+        notes = c(notes, paste0("Nucleotides not shown, the positions do not fit.\n",
+                                "  Narrow the x-axis (Manual)."))
+      }
     } else if(!is.null(limits)){
       plot1 = plot1 + scale_x_continuous(limits = limits)
       plot2 = plot2 + scale_x_continuous(limits = limits)
     }
     messages$heatmapend_warning <- if(length(notes) > 0) paste(notes, collapse = "\n")
-
-    plotsForDownload$heatmapEnds <- list(first = plot1, second = plot2)
     
-    grid.arrange(plot1, plot2, ncol=2)
+    widths = if(is.null(layout)) c(1, 1) else layout$widths
+    plotsForDownload$heatmapEnds <- list(first = plot1, second = plot2)
+    plotsForDownload$heatmapEnds_size <- list(width = if(is.null(layout)) input$plotWidth else layout$width,
+                                              widths = widths)
+    
+    grid.arrange(plot1, plot2, ncol=2, widths = widths)
   })
-  
+
   ##this function still needs to be implemented
   ##will save a lot of time
   outcomePlotData <- reactive({
@@ -3814,8 +3935,9 @@ server <- function(input, output, session) {
     content = function(file) {
       if(!is.null(plotsForDownload$heatmapEnds)){
         #fixed cols and rows for now
-        ggsave(file, arrangeGrob(grobs=plotsForDownload$heatmapEnds, ncol=2, nrow = 1),height=input$plotHeight/72, width=input$plotWidth/72,limitsize = FALSE, device = "pdf")
-        
+        size = plotsForDownload$heatmapEnds_size
+        ggsave(file, arrangeGrob(grobs=plotsForDownload$heatmapEnds, ncol=2, nrow = 1, widths = size$widths),height=input$plotHeight/72, width=size$width/72,limitsize = FALSE, device = "pdf")
+
       }
     }
   )
@@ -4929,7 +5051,10 @@ server <- function(input, output, session) {
   
   output$ui_heatmapend <- renderUI({
     height = input$plotHeight
-    plotOutput("outcomeHeatmapEnd", height = height, width = input$plotWidth)
+    ##wider than set when needed to fit the nucleotides; without data (yet) the set width
+    layout = tryCatch(heatmap_end_layout(), error = function(e) NULL)
+    width = if(is.null(layout)) input$plotWidth else layout$width
+    plotOutput("outcomeHeatmapEnd", height = height, width = width)
   })
   
   output$ui_heatmapstartend <- renderUI({

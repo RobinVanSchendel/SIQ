@@ -41,3 +41,51 @@ test_that("nucleotide_labels follows the axis limits and stays inside the sequen
   expect_equal(unique(out$Subject), "ref")
   expect_equal(nrow(nucleotide_labels(refs[0, ], counts, "pos", "left")), 0)
 })
+
+target_sites <- load_app_function("target_sites")
+site_markers <- load_app_function("site_markers")
+positions_on_axis <- load_app_function("positions_on_axis")
+nucleotide_layout <- load_app_function("nucleotide_layout")
+
+## reference rows pointing at a second site at +4
+nicks <- rows
+nicks$delRelativeStart <- c(4, 4, -1)
+nicks$delRelativeEnd <- c(4, 4, 2)
+
+test_that("target_sites gives 0 and the sites of the reference rows, not those of events", {
+  sites <- target_sites(nicks)
+  expect_equal(sites$site, c(0, 4))
+  expect_equal(unique(sites$Subject), "ref")
+  expect_equal(target_sites(rows)$site, 0)
+  expect_equal(target_sites(rows["Subject"])$site, 0)
+  expect_equal(nrow(target_sites(NULL)), 0)
+})
+
+test_that("site_markers puts a site on the junction next to its position in either plot", {
+  sites <- target_sites(nicks)
+  counts <- data.frame(Subject = "ref", pos = c(-2, 6))
+  left <- site_markers(sites, counts, "pos", "left")
+  expect_equal(left$x, c(0.5, 4.5))
+  expect_equal(left$label, c("0", "+4"))
+  expect_equal(site_markers(sites, counts, "pos", "right")$x, c(-0.5, 3.5))
+  ## only sites within what is shown
+  expect_equal(site_markers(sites, counts, "pos", "left", limits = c(-2, 2))$label, "0")
+})
+
+test_that("positions_on_axis takes the widest target, or the limits", {
+  counts <- data.frame(Subject = c("a", "a", "b", "b"), pos = c(-2, 6, 0, 20))
+  expect_equal(positions_on_axis(counts, "pos"), 21)
+  expect_equal(positions_on_axis(counts, "pos", limits = c(-10, 10)), 21)
+  expect_equal(positions_on_axis(counts[1:2, ], "pos"), 9)
+})
+
+test_that("nucleotide_layout widens the figure and gives every position the same room", {
+  layout <- nucleotide_layout(c(91, 345), label_width = 150, width = 1000)
+  expect_equal(layout$width, 2300)
+  expect_equal((layout$widths - 150) / c(91, 345), rep(layout$per_position, 2))
+  expect_equal(sum(layout$widths), layout$width)
+  ## never narrower than asked for, never widened beyond the maximum
+  expect_equal(nucleotide_layout(c(21, 21), 150, 1000)$width, 1000)
+  expect_equal(nucleotide_layout(c(2000, 2000), 150, 1000)$width, 5000)
+  expect_equal(nucleotide_layout(c(2000, 2000), 150, 6000)$width, 6000)
+})
