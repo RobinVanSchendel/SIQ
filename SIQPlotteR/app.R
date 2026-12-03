@@ -128,6 +128,46 @@ siq_version <- function(version_file = "VERSION"){
 }
 SIQ_VERSION <- siq_version()
 
+## The reference sequence per target, from the reference rows of the data (WT without reads).
+## offset is the index in that sequence of the last nucleotide left of position 0. Targets of which
+## the reference rows disagree are left out
+reference_sequences <- function(df){
+  needed = c("Subject", "Raw", "delStart", "delRelativeStart", "countEvents", "Type")
+  if(is.null(df) || !all(needed %in% colnames(df))){
+    return(data.frame(Subject = character(0), Raw = character(0), offset = numeric(0)))
+  }
+  df %>% ungroup() %>%
+    filter(countEvents == 0, Type %in% c("WT", "Reference"), !is.na(Raw), Raw != "") %>%
+    transmute(Subject = as.character(Subject), Raw = toupper(as.character(Raw)),
+              offset = delStart - delRelativeStart) %>%
+    filter(!is.na(offset)) %>% distinct() %>%
+    group_by(Subject) %>% filter(n() == 1) %>% ungroup() %>% as.data.frame()
+}
+
+## The nucleotides along the HeatmapEnds x axis of every target, over limits when given and
+## otherwise over the target's own positions. A position is the junction between nucleotides
+## offset + position and offset + position + 1: side "left" gives the one before the junction
+## (the end of the left flank), "right" the one after it (the start of the right flank)
+nucleotide_labels <- function(refs, counts, position, side, limits = NULL){
+  labels = lapply(unique(as.character(counts$Subject)), function(subject){
+    ref = refs[refs$Subject == subject, ]
+    range_x = if(is.null(limits)) counts[[position]][counts$Subject == subject] else limits
+    range_x = range_x[!is.na(range_x)]
+    if(nrow(ref) != 1 || length(range_x) == 0) return(NULL)
+    positions = seq(ceiling(min(range_x)), floor(max(range_x)))
+    index = ref$offset + positions + (if(side == "right") 1 else 0)
+    inside = index >= 1 & index <= nchar(ref$Raw)
+    data.frame(Subject = rep(subject, sum(inside)), position = positions[inside],
+               base = substring(ref$Raw, index[inside], index[inside]))
+  })
+  bind_rows(labels)
+}
+
+## File name of an export, starting with date and time: 20261203_143806_plotsTornado.pdf
+export_filename <- function(name, time = Sys.time()){
+  paste0(format(time, "%Y%m%d_%H%M%S_"), name)
+}
+
 ## A plot on screen is a png of at most 32767 pixels high (more fails with a cairo error), and
 ## high-resolution screens use several image pixels per plot pixel
 capped_height <- function(height, pixelratio = 1){
@@ -757,6 +797,7 @@ ui <- fluidPage(
                     max = 500,
                     value = c(-100,100),
                     step = 5),
+        checkboxInput("HeatmapEnds_nucleotides", "Show every position with its nucleotide", value = FALSE),
         radioButtons("HeatmapEnds_gradient",
                      "Select color gradient:",
                      c("white, black, red",
@@ -2433,7 +2474,7 @@ server <- function(input, output, session) {
   })
 
   output$exportDiversity = downloadHandler(
-    filename = function() { paste0(format(Sys.time(), "%Y%m%d_%H%M%S_"), "plotsDiversity.pdf") },
+    filename = function() {export_filename("plotsDiversity.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$diversity)){
         ggsave(file, plotsForDownload$diversity, height = diversity_height() / 72,
@@ -2551,6 +2592,60 @@ server <- function(input, output, session) {
   })
   
   
+  ##HeatmapEnds with a tick at every position and, where there is room for them, the nucleotides
+  ##of each target under the ticks of its panel
+  add_nucleotides <- function(plot1, plot2, counts1, counts2, row_column, limits){
+    refs = reference_sequences(in_data())
+    subjects = unique(as.character(c(counts1$Subject, counts2$Subject)))
+    labels1 = nucleotide_labels(refs, counts1, "delRelativeStartTD", "left", limits)
+    labels2 = nucleotide_labels(refs, counts2, "delRelativeEndTD", "right", limits)
+    notes = character(0)
+    missing = setdiff(subjects, refs$Subject)
+    if(length(missing) > 0){
+      notes = paste("No single reference sequence in the data for:", paste(missing, collapse = ", "))
+    }
+
+    ##the room per position, estimated in pixels from the plot size
+    font = if(is.null(input$theme_font)) 12 else input$theme_font
+    rows = unique(as.character(counts1[[row_column]]))
+    label_width = max(nchar(rows), 1) * font * 0.5 + 110
+    ##length of the axis ticks (ggplot default), the letters go below them
+    tick = 2.75
+    ##each of the two plots has its own range of positions, so its own room
+    add = function(plot, counts, position, labels, side){
+      n_positions = if(!is.null(limits)) diff(limits) + 1 else
+        max(1, tapply(counts[[position]], as.character(counts$Subject), function(x) diff(range(x, na.rm = TRUE)) + 1))
+      per_position = max(1, input$plotWidth / 2 - label_width) / n_positions
+      steps = c(5, 10, 20, 50, 100, 200, 500, 1000)
+      step = c(steps[steps * per_position >= 30], 1000)[1]
+      plot = plot + scale_x_continuous(
+        limits = if(!is.null(limits)) limits + c(-0.5, 0.5),
+        breaks = function(lims) seq(ceiling(lims[1]), floor(lims[2])),
+        labels = function(b) ifelse(b %% step == 0, b, ""))
+      ##a monospace letter is about 0.6 of the font size wide
+      letter = min(font, per_position / 0.65)
+      note = NULL
+      if(letter < 5){
+        width = ceiling(2 * (n_positions * 5 * 0.65 + label_width) / 100) * 100
+        note = paste0(side, " plot: nucleotides not shown, ", n_positions, " positions do not fit.\n",
+                      "  Narrow the x-axis (Manual)",
+                      if(width <= 5000) paste0(" or make the plot ", width, " pixels wide"), ".")
+      } else if(nrow(labels) > 0){
+        ##drawn outside the panel, just under the ticks, with the position numbers moved below them.
+        ##vjust counts in letter heights, a capital being about 0.72 of the font size
+        plot = plot +
+          geom_text(data = labels, aes(x = position, y = -Inf, label = base), inherit.aes = FALSE,
+                    vjust = 1 + (tick + 1.5) / (letter * 0.72), family = "mono", size = letter / .pt) +
+          coord_cartesian(clip = "off") +
+          theme(axis.text.x = element_text(margin = margin(t = letter + 4)))
+      }
+      list(plot = plot, note = note)
+    }
+    left = add(plot1, counts1, "delRelativeStartTD", labels1, "Left")
+    right = add(plot2, counts2, "delRelativeEndTD", labels2, "Right")
+    list(plot1 = left$plot, plot2 = right$plot, notes = c(notes, left$note, right$note))
+  }
+
   output$outcomeHeatmapEnd <- renderPlot({
     req(heatmapEndData_data())
     
@@ -2587,24 +2682,30 @@ server <- function(input, output, session) {
       plot2 = plot2 + facet_wrap(Subject ~., ncol = 1, scales = "free")
     }
     ##option to manually plot the x-axis
+    limits = NULL
+    notes = character(0)
     if(input$HeatmapEnds_set_xaxis == "Manual"){
-      plot1 = plot1 + scale_x_continuous(limits = c(input$HeatmapEnds_Xaxis[1],input$HeatmapEnds_Xaxis[2]))
-      plot2 = plot2 + scale_x_continuous(limits = c(input$HeatmapEnds_Xaxis[1],input$HeatmapEnds_Xaxis[2]))
+      limits = c(input$HeatmapEnds_Xaxis[1],input$HeatmapEnds_Xaxis[2])
       ##check if nothing is missing. Display a warning message if some data is missing
-      nrows1 = counts1 %>% filter(delRelativeStartTD < input$HeatmapEnds_Xaxis[1] | delRelativeStartTD > input$HeatmapEnds_Xaxis[2]) %>% nrow()
-      nrows2 = counts2 %>% filter(delRelativeEndTD < input$HeatmapEnds_Xaxis[1] | delRelativeEndTD > input$HeatmapEnds_Xaxis[2]) %>% nrow()
+      nrows1 = counts1 %>% filter(delRelativeStartTD < limits[1] | delRelativeStartTD > limits[2]) %>% nrow()
+      nrows2 = counts2 %>% filter(delRelativeEndTD < limits[1] | delRelativeEndTD > limits[2]) %>% nrow()
       total_rows = nrows1 + nrows2
       ##if >0 there is data not being plotted
       if(total_rows > 0 ){
-        messages$heatmapend_warning <- paste("Some data is not displayed now, number of rows (",total_rows,")")
-      } else{
-        messages$heatmapend_warning <- NULL
+        notes = paste("Some data is not displayed now, number of rows (",total_rows,")")
       }
-    } else{
-      #clear warning message if not needed
-      messages$heatmapend_warning <- NULL
     }
-    
+    if(isTRUE(input$HeatmapEnds_nucleotides)){
+      added = add_nucleotides(plot1, plot2, counts1, counts2, row_column, limits)
+      plot1 = added$plot1
+      plot2 = added$plot2
+      notes = c(notes, added$notes)
+    } else if(!is.null(limits)){
+      plot1 = plot1 + scale_x_continuous(limits = limits)
+      plot2 = plot2 + scale_x_continuous(limits = limits)
+    }
+    messages$heatmapend_warning <- if(length(notes) > 0) paste(notes, collapse = "\n")
+
     plotsForDownload$heatmapEnds <- list(first = plot1, second = plot2)
     
     grid.arrange(plot1, plot2, ncol=2)
@@ -3709,7 +3810,7 @@ server <- function(input, output, session) {
   })
   
   output$exportheatmapEnd = downloadHandler(
-    filename = function() {"plotsHeatmapEnds.pdf"},
+    filename = function() {export_filename("plotsHeatmapEnds.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$heatmapEnds)){
         #fixed cols and rows for now
@@ -3720,7 +3821,7 @@ server <- function(input, output, session) {
   )
   
   output$exportSizeDiff = downloadHandler(
-    filename = function() {"plotsSizeDiff.pdf"},
+    filename = function() {export_filename("plotsSizeDiff.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$sizeDiffs)){
         ggsave(file, plotsForDownload$sizeDiffs,height=input$plotHeight/72, width=input$plotWidth/72,limitsize = FALSE, device = "pdf")
@@ -3729,7 +3830,7 @@ server <- function(input, output, session) {
     }
   )
   output$exportSNVs = downloadHandler(
-    filename = function() {"plotsSNVs.pdf"},
+    filename = function() {export_filename("plotsSNVs.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$snvs)){
         if(input$sepBySubject == "Combined plot"){
@@ -3745,7 +3846,7 @@ server <- function(input, output, session) {
     }
   )
   output$exportTarget = downloadHandler(
-    filename = function() {"plotsTarget.pdf"},
+    filename = function() {export_filename("plotsTarget.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$target)){
         plots = length(input$multiGroupOrder)
@@ -3759,7 +3860,7 @@ server <- function(input, output, session) {
   
   
   output$exportSize = downloadHandler(
-    filename = function() {"plotsSize.pdf"},
+    filename = function() {export_filename("plotsSize.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$size)){
         #print(paste("height: ",input$plotHeight/72))
@@ -3770,7 +3871,7 @@ server <- function(input, output, session) {
     }
   )
   output$exportType = downloadHandler(
-    filename = function() {"plotsType.pdf"},
+    filename = function() {export_filename("plotsType.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$types)){
         ggsave(file, plotsForDownload$types[["type"]],height=input$plotHeight/72, width=input$plotWidth/72,limitsize = FALSE, device = "pdf")
@@ -3778,7 +3879,7 @@ server <- function(input, output, session) {
     }
   )
   output$exportOutcome = downloadHandler(
-    filename = function() {"plotsOutcome.pdf"},
+    filename = function() {export_filename("plotsOutcome.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$outcomes)){
         nrow = length(plotsForDownload$outcomes)
@@ -3792,7 +3893,7 @@ server <- function(input, output, session) {
   )
   
   output$exportHom = downloadHandler(
-    filename = function() {"plotsHom.pdf"},
+    filename = function() {export_filename("plotsHom.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$homs)){
         ggsave(file, plotsForDownload$homs,height=input$plotHeight/72, width=input$plotWidth/72, limitsize = FALSE)
@@ -3801,7 +3902,7 @@ server <- function(input, output, session) {
   )
   
   output$export1bpInsertion = downloadHandler(
-    filename = function() {"plots1bpInsertion.pdf"},
+    filename = function() {export_filename("plots1bpInsertion.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$plot1bpInsertion)){
         ggsave(file, plotsForDownload$plot1bpInsertion,height=input$plotHeight/72, width=input$plotWidth/72, limitsize = FALSE)
@@ -3810,7 +3911,7 @@ server <- function(input, output, session) {
   )
   
   output$export = downloadHandler(
-    filename = function() { paste0(format(Sys.time(), "%Y%m%d_%H%M%S_"), "plotsTornado.pdf")},
+    filename = function() {export_filename("plotsTornado.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$tornados)){
         parts = plotsForDownload$tornados$data %>% select(Alias, Subject) %>% distinct() %>% nrow
@@ -3823,7 +3924,7 @@ server <- function(input, output, session) {
     }
   )
   output$exportAlleles = downloadHandler(
-    filename = function() {"plotsAlleles.pdf"},
+    filename = function() {export_filename("plotsAlleles.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$alleles)){
         parts = length(plotsForDownload$alleles)
@@ -3835,7 +3936,7 @@ server <- function(input, output, session) {
   )
   
   output$exportTI = downloadHandler(
-    filename = function() {"plotsTornadoTI.pdf"},
+    filename = function() {export_filename("plotsTornadoTI.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$tornadoTI)){
         nrow = ceiling(length(plotsForDownload$tornadoTI)/plotsForDownload$tornadoTIcols)
@@ -3849,7 +3950,7 @@ server <- function(input, output, session) {
   )
   
   output$exportSampleInfo = downloadHandler(
-    filename = function() {"SIQ_SampleInfo.pdf"},
+    filename = function() {export_filename("SIQ_SampleInfo.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$samples)){
         if(!is.null(in_stat())){
