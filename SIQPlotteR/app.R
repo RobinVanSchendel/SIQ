@@ -249,6 +249,59 @@ add_target_sites <- function(plot, markers, counts, row_column, font, plot_heigh
     geom_blank(data = markers, aes(y = label_top), inherit.aes = FALSE)
 }
 
+## HeatmapEnds as a difference from the controls: per target, every row minus the average of the
+## control rows at the same position, a row without an event there counting as 0. Positions without
+## an event in the row or in any control are left out. So are targets without a control row, as there
+## is nothing to compare them with
+control_difference <- function(counts, position, row_column, controls){
+  counts = as.data.frame(ungroup(counts))
+  counts = counts[!is.na(counts[[position]]) & !is.na(counts[[row_column]]), ]
+  parts = lapply(unique(as.character(counts$Subject)), function(subject){
+    part = counts[as.character(counts$Subject) == subject, ]
+    rows = unique(as.character(part[[row_column]]))
+    used = intersect(rows, controls)
+    if(length(used) == 0) return(NULL)
+    positions = sort(unique(part[[position]]))
+    values = matrix(0, length(rows), length(positions), dimnames = list(rows, NULL))
+    values[cbind(match(part[[row_column]], rows), match(part[[position]], positions))] =
+      ifelse(is.na(part$fraction), 0, part$fraction)
+    average = colMeans(values[used, , drop = FALSE])
+    out = data.frame(Subject = subject, row = rep(rows, times = length(positions)),
+                     position = rep(positions, each = length(rows)),
+                     fraction = as.vector(values), controls = rep(average, each = length(rows)))
+    out[out$fraction != 0 | out$controls != 0, ]
+  })
+  out = bind_rows(parts)
+  if(nrow(out) == 0) return(counts[0, ])
+  out$difference = out$fraction - out$controls
+  names(out)[names(out) == "row"] = row_column
+  names(out)[names(out) == "position"] = position
+  out[[row_column]] = factor(out[[row_column]], levels = levels(factor(counts[[row_column]])))
+  rownames(out) = NULL
+  out
+}
+
+## The rows that are preselected as controls: non-targeting and wild-type ones
+default_controls <- function(rows){
+  rows[grepl("non[-_. ]?targeting|wild[-_. ]?type", rows, ignore.case = TRUE)]
+}
+
+## The values of a HeatmapEnds plot that are in view: those at a position, within limits when given
+shown_values <- function(counts, position, value, limits = NULL){
+  x = counts[[position]]
+  inside = !is.na(x)
+  if(!is.null(limits)) inside = inside & x >= limits[1] & x <= limits[2]
+  counts[[value]][inside]
+}
+
+## The end of the colour scale that the left and right HeatmapEnds plot share: the number asked for,
+## or otherwise the largest value shown, in either direction
+colour_scale_maximum <- function(values, wanted = NULL){
+  if(length(wanted) == 1 && is.finite(wanted) && wanted > 0) return(wanted)
+  largest = max(0, abs(values[is.finite(values)]))
+  if(largest > 0) largest else 1
+}
+
 ## The matrix of the Outcomes heatmap: a row per sample, a column per outcome, holding the log2
 ## fraction compared to the controls, cut off at plus and minus limit. With several targets the row
 ## names include the target
@@ -926,23 +979,53 @@ ui <- fluidPage(
                      choices = c("Automatic","Manual"),
                      inline = T
                      ),
-        sliderInput("HeatmapEnds_Xaxis",
-                    "Set limits for x-axis (only if Manual selected):",
-                    min = -500,
-                    max = 500,
-                    value = c(-100,100),
-                    step = 5),
+        conditionalPanel(
+          condition = "input.HeatmapEnds_set_xaxis == 'Manual'",
+          sliderInput("HeatmapEnds_Xaxis_left",
+                      "X-axis limits of the left plot:",
+                      min = -500,
+                      max = 500,
+                      value = c(-100,100),
+                      step = 5),
+          sliderInput("HeatmapEnds_Xaxis_right",
+                      "X-axis limits of the right plot:",
+                      min = -500,
+                      max = 500,
+                      value = c(-100,100),
+                      step = 5)
+        ),
         checkboxInput("HeatmapEnds_nucleotides", "Show every position with its nucleotide", value = TRUE),
         conditionalPanel(
           condition = "input.HeatmapEnds_nucleotides",
           checkboxInput("HeatmapEnds_nucleotide_colours", "Colour the nucleotides (IGV colours)", value = TRUE)
         ),
         checkboxInput("HeatmapEnds_target_sites", "Mark the target sites", value = TRUE),
-        radioButtons("HeatmapEnds_gradient",
-                     "Select color gradient:",
-                     c("white, black, red",
-                       "white, blue")
-                     ),
+        checkboxInput("HeatmapEnds_difference", "Show the difference from control rows", value = FALSE),
+        conditionalPanel(
+          condition = "input.HeatmapEnds_difference",
+          pickerInput(
+            inputId = "HeatmapEnds_controls",
+            label = "Select the control samples or groups:",
+            choices = NULL,
+            options = list(
+              `actions-box` = TRUE,
+              size = 10,
+              `live-search` = TRUE,
+              `selected-text-format` = "count > 3"
+            ),
+            multiple = TRUE
+          )
+        ),
+        conditionalPanel(
+          condition = "!input.HeatmapEnds_difference",
+          radioButtons("HeatmapEnds_gradient",
+                       "Select color gradient:",
+                       c("white, black, red",
+                         "white, blue")
+                       )
+        ),
+        numericInput("HeatmapEnds_colour_max", "Colour scale maximum (empty: automatic):",
+                     value = NA, min = 0, step = 0.05),
         downloadButton('exportheatmapEnd','Download PDF')
       ),
       conditionalPanel(
@@ -2624,17 +2707,21 @@ server <- function(input, output, session) {
   )
 
   output$heatmap_end_data <- DT::renderDataTable({
-    req(heatmapEndData_data())
-    
-    data = heatmapEndData_data()
-    
+    req(heatmap_end_values())
+
+    ##the values as plotted
+    data = heatmap_end_values()
+
     ##combined the data.frames
     totalData = dplyr::bind_rows(data[[1]], data[[2]])
-    
+
     ##ensure a different order
     totalData = totalData %>% relocate(delRelativeEndTD, .after = delRelativeStartTD)
     if(data$grouped){
       totalData = totalData %>% rename(`mean fraction` = fraction)
+    }
+    if(data$difference){
+      totalData = totalData %>% rename(`control average` = controls)
     }
 
     dt = DT::datatable(totalData,rownames = FALSE,extensions = 'Buttons', options = list(
@@ -2732,9 +2819,46 @@ server <- function(input, output, session) {
   })
   
   
+  ##offer the rows of HeatmapEnds as controls. A selection is kept as long as its rows exist,
+  ##otherwise the non-targeting and wild-type rows are selected
+  heatmap_end_control_choices <- reactiveVal(NULL)
+  observe({
+    req(isTRUE(input$HeatmapEnds_difference))
+    data = heatmapEndData_data()
+    row_column = data$row_column
+    present = unique(c(as.character(data[[1]][[row_column]]), as.character(data[[2]][[row_column]])))
+    choices = intersect(rev(levels(data[[1]][[row_column]])), present)
+    if(identical(choices, isolate(heatmap_end_control_choices()))) return()
+    heatmap_end_control_choices(choices)
+    selected = intersect(isolate(input$HeatmapEnds_controls), choices)
+    if(length(selected) == 0) selected = default_controls(choices)
+    updatePickerInput(session, "HeatmapEnds_controls", choices = choices, selected = selected)
+  })
+
+  ##what HeatmapEnds shows: the fractions, or their difference from the control rows
+  heatmap_end_values <- reactive({
+    data = heatmapEndData_data()
+    data$difference = isTRUE(input$HeatmapEnds_difference)
+    data$value = "fraction"
+    data$without_controls = character(0)
+    if(data$difference){
+      validate(need(length(input$HeatmapEnds_controls) > 0,
+                    "Select the control samples or groups to compare with."))
+      subjects = unique(as.character(c(data[[1]]$Subject, data[[2]]$Subject)))
+      data[[1]] = control_difference(data[[1]], "delRelativeStartTD", data$row_column, input$HeatmapEnds_controls)
+      data[[2]] = control_difference(data[[2]], "delRelativeEndTD", data$row_column, input$HeatmapEnds_controls)
+      validate(need(nrow(data[[1]]) > 0 && nrow(data[[2]]) > 0,
+                    "None of the selected controls has events to compare with."))
+      data$without_controls = setdiff(subjects, as.character(c(data[[1]]$Subject, data[[2]]$Subject)))
+      data$value = "difference"
+    }
+    data
+  })
+
+  ##the manual x-axis limits of the left and right HeatmapEnds plot, NULL when set automatically
   heatmap_end_limits <- reactive({
     if(identical(input$HeatmapEnds_set_xaxis, "Manual")){
-      c(input$HeatmapEnds_Xaxis[1], input$HeatmapEnds_Xaxis[2])
+      list(left = input$HeatmapEnds_Xaxis_left, right = input$HeatmapEnds_Xaxis_right)
     }
   })
   
@@ -2742,15 +2866,15 @@ server <- function(input, output, session) {
   ##when the letters do not fit
   heatmap_end_layout <- reactive({
     if(!isTRUE(input$HeatmapEnds_nucleotides)) return(NULL)
-    data = heatmapEndData_data()
+    data = heatmap_end_values()
     refs = reference_sequences(in_data())
     if(!any(as.character(data[[1]]$Subject) %in% refs$Subject)) return(NULL)
     ##the room next to the positions (row names, legend), estimated in pixels
     font = if(is.null(input$theme_font)) 12 else input$theme_font
     rows = unique(as.character(data[[1]][[data$row_column]]))
     label_width = max(nchar(rows), 1) * font * 0.5 + 110
-    n_positions = c(positions_on_axis(data[[1]], "delRelativeStartTD", heatmap_end_limits()),
-                    positions_on_axis(data[[2]], "delRelativeEndTD", heatmap_end_limits()))
+    n_positions = c(positions_on_axis(data[[1]], "delRelativeStartTD", heatmap_end_limits()$left),
+                    positions_on_axis(data[[2]], "delRelativeEndTD", heatmap_end_limits()$right))
     ##boxes need a bit more room than letters alone
     letter_width = if(isTRUE(input$HeatmapEnds_nucleotide_colours)) 0.8 else 0.65
     layout = nucleotide_layout(n_positions, label_width, input$plotWidth, letter_width)
@@ -2802,59 +2926,75 @@ server <- function(input, output, session) {
   }
   
   output$outcomeHeatmapEnd <- renderPlot({
-    req(heatmapEndData_data())
-    
-    data = heatmapEndData_data()
+    ##nothing to download or to note until the plot below is made
+    plotsForDownload$heatmapEnds <- NULL
+    messages$heatmapend_warning <- NULL
+    req(heatmap_end_values())
+
+    data = heatmap_end_values()
     counts1 = data[[1]]
     counts2 = data[[2]]
-    
-    ##choose gradient
-    if(input$HeatmapEnds_gradient == "white, black, red"){
-      gradient = scale_fill_gradientn(colours = c("white", "black", "red"))
+    value = data$value
+    limits = heatmap_end_limits()
+
+    ##one colour scale for both plots, so a colour means the same left and right
+    shown = c(shown_values(counts1, "delRelativeStartTD", value, limits$left),
+              shown_values(counts2, "delRelativeEndTD", value, limits$right))
+    top = colour_scale_maximum(shown, input$HeatmapEnds_colour_max)
+    if(data$difference){
+      gradient = scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", midpoint = 0,
+                                      limits = c(-top, top), oob = scales::squish)
     } else{
-      gradient = scale_fill_gradientn(colours = c("white", "blue"))
+      colours = if(input$HeatmapEnds_gradient == "white, black, red") c("white", "black", "red") else c("white", "blue")
+      gradient = scale_fill_gradientn(colours = colours, limits = c(0, top), oob = scales::squish)
     }
     row_column = data$row_column
-    plot1 = ggplot(counts1, aes(x=delRelativeStartTD, y = .data[[row_column]] , fill = fraction)) +
+    plot1 = ggplot(counts1, aes(x=delRelativeStartTD, y = .data[[row_column]] , fill = .data[[value]])) +
       geom_tile() +
       #scale_fill_viridis_c()
       gradient +
       theme_object()+
       labs(y = row_column)+
       NULL
-    plot2 = ggplot(counts2, aes(x=delRelativeEndTD, y = .data[[row_column]] , fill = fraction)) +
+    plot2 = ggplot(counts2, aes(x=delRelativeEndTD, y = .data[[row_column]] , fill = .data[[value]])) +
       geom_tile() +
       gradient +
       theme_object()+
       labs(y = row_column)+
       NULL
-    if(data$grouped){
-      plot1 = plot1 + labs(fill = "mean fraction")
-      plot2 = plot2 + labs(fill = "mean fraction")
-    }
+    legend = if(data$difference) "difference\nfrom controls" else if(data$grouped) "mean fraction" else "fraction"
+    plot1 = plot1 + labs(fill = legend)
+    plot2 = plot2 + labs(fill = legend)
     if(length(unique(counts1$Subject))>1){
       plot1 = plot1 + facet_wrap(Subject ~., ncol = 1, scales = "free")
       plot2 = plot2 + facet_wrap(Subject ~., ncol = 1, scales = "free")
     }
     ##option to manually plot the x-axis
-    limits = heatmap_end_limits()
     notes = character(0)
     if(!is.null(limits)){
       ##check if nothing is missing. Display a warning message if some data is missing
-      nrows1 = counts1 %>% filter(delRelativeStartTD < limits[1] | delRelativeStartTD > limits[2]) %>% nrow()
-      nrows2 = counts2 %>% filter(delRelativeEndTD < limits[1] | delRelativeEndTD > limits[2]) %>% nrow()
+      measured = heatmapEndData_data()
+      nrows1 = measured[[1]] %>% filter(delRelativeStartTD < limits$left[1] | delRelativeStartTD > limits$left[2]) %>% nrow()
+      nrows2 = measured[[2]] %>% filter(delRelativeEndTD < limits$right[1] | delRelativeEndTD > limits$right[2]) %>% nrow()
       total_rows = nrows1 + nrows2
       ##if >0 there is data not being plotted
       if(total_rows > 0 ){
         notes = paste("Some data is not displayed now, number of rows (",total_rows,")")
       }
     }
+    beyond = sum(abs(shown) > top * (1 + 1e-9), na.rm = TRUE)
+    if(beyond > 0){
+      notes = c(notes, paste("Values beyond the colour scale maximum get its end colour (", beyond, ")"))
+    }
+    if(length(data$without_controls) > 0){
+      notes = c(notes, paste("Not shown, no control among its rows:", paste(data$without_controls, collapse = ", ")))
+    }
     if(isTRUE(input$HeatmapEnds_target_sites)){
       sites = target_sites(in_data())
       font = if(is.null(input$theme_font)) 12 else input$theme_font
-      plot1 = add_target_sites(plot1, site_markers(sites, counts1, "delRelativeStartTD", "left", limits),
+      plot1 = add_target_sites(plot1, site_markers(sites, counts1, "delRelativeStartTD", "left", limits$left),
                                counts1, row_column, font, input$plotHeight)
-      plot2 = add_target_sites(plot2, site_markers(sites, counts2, "delRelativeEndTD", "right", limits),
+      plot2 = add_target_sites(plot2, site_markers(sites, counts2, "delRelativeEndTD", "right", limits$right),
                                counts2, row_column, font, input$plotHeight)
     }
     layout = heatmap_end_layout()
@@ -2869,13 +3009,14 @@ server <- function(input, output, session) {
       }
     }
     if(!is.null(layout)){
-      plot1 = add_nucleotides(plot1, nucleotide_labels(refs, counts1, "delRelativeStartTD", "left", limits),
-                              limits, layout)
-      plot2 = add_nucleotides(plot2, nucleotide_labels(refs, counts2, "delRelativeEndTD", "right", limits),
-                              limits, layout)
+      plot1 = add_nucleotides(plot1, nucleotide_labels(refs, counts1, "delRelativeStartTD", "left", limits$left),
+                              limits$left, layout)
+      plot2 = add_nucleotides(plot2, nucleotide_labels(refs, counts2, "delRelativeEndTD", "right", limits$right),
+                              limits$right, layout)
     } else if(!is.null(limits)){
-      plot1 = plot1 + scale_x_continuous(limits = limits)
-      plot2 = plot2 + scale_x_continuous(limits = limits)
+      ##half a position extra on both sides, otherwise the outermost columns are cut off
+      plot1 = plot1 + scale_x_continuous(limits = limits$left + c(-0.5, 0.5))
+      plot2 = plot2 + scale_x_continuous(limits = limits$right + c(-0.5, 0.5))
     }
     messages$heatmapend_warning <- if(length(notes) > 0) paste(notes, collapse = "\n")
     
