@@ -128,6 +128,12 @@ siq_version <- function(version_file = "VERSION"){
 }
 SIQ_VERSION <- siq_version()
 
+## A plot on screen is a png of at most 32767 pixels high (more fails with a cairo error), and
+## high-resolution screens use several image pixels per plot pixel
+capped_height <- function(height, pixelratio = 1){
+  min(height, floor(32000 / max(1, pixelratio)))
+}
+
 ## The groups of a column in the order of the sort list, also when that list is not (yet) up to date
 sorted_groups <- function(values, order){
   groups = sort(unique(as.character(values)))
@@ -308,6 +314,10 @@ dbnameSubScreen = "data/MBCrisprMBSubscreeen_Full_1.db"
 dbNameSubScreenTUDelft = "data/MBCrisprMBSubscreeen_TUDelft_1.db"
 
 options(shiny.maxRequestSize=4048*1024^2)
+## Combining plots (arrangeGrob) outside a plot opens R's default graphics device, which would
+## write Rplots.pdf in the app folder. The server cannot write there, so the PDF export failed.
+## Use a default device without a file.
+options(device = function(...) grDevices::pdf(NULL, ...))
 
 #exampleExcel = "data/20210305_093157_SIQ.xlsx"
 #exampleExcel = "data/20220127_103430_SIQ_complete.xlsx"
@@ -2401,7 +2411,7 @@ server <- function(input, output, session) {
 
   output$ui_diversity <- renderUI({
     req(diversity_data())
-    plotOutput("diversityPlot", height = diversity_height(), width = input$plotWidth)
+    plotOutput("diversityPlot", height = screen_height(diversity_height()), width = input$plotWidth)
   })
 
   output$diversity_data_table <- DT::renderDataTable({
@@ -2525,7 +2535,8 @@ server <- function(input, output, session) {
     req(heatmapStartEndData_data())
     
     result = heatmapStartEndData_data()
-    plot = ggplot(result$data, aes(x = delRelativeStartTD , y = delRelativeEndTD , fill = total_fraction )) +
+    validate(need(nrow(result$data) > 0, "No events to show for the current selection."))
+    plot = ggplot(result$data,aes(x = delRelativeStartTD , y = delRelativeEndTD , fill = total_fraction )) +
       geom_tile() +
       facet_wrap(unique(c(result$panel_column, "Subject"))) +
       ##perhaps change later
@@ -4782,6 +4793,11 @@ server <- function(input, output, session) {
       return(nrows+1)
   }
   
+  ##the height of plots that grow with the number of samples
+  screen_height <- function(height){
+    capped_height(height, session$clientData$pixelratio)
+  }
+
   output$ui_plot <- renderUI({
     req(plot_rows())
     if(debug){
@@ -4792,7 +4808,7 @@ server <- function(input, output, session) {
   })
   
   output$ui_tornadplot_flankinsertions <- renderUI({
-    plotOutput("tornadoPlotFI", height = plot_rows_no_col()*input$plotHeight, width = input$plotWidth)
+    plotOutput("tornadoPlotFI", height = screen_height(plot_rows_no_col()*input$plotHeight), width = input$plotWidth)
   })
   
   output$ui_outcome <- renderUI({
@@ -4803,7 +4819,7 @@ server <- function(input, output, session) {
     } else{
       height = input$plotHeight
     }
-      plotOutput("outcomePlot", height = height, width = input$plotWidth)
+      plotOutput("outcomePlot", height = screen_height(height), width = input$plotWidth)
   })
   output$ui_1bpinsertion <- renderUI({
     height = input$plotHeight
@@ -4861,7 +4877,7 @@ server <- function(input, output, session) {
       if(input$alleleTopOutcomesChoice == "Sample"){
         nrSubjects = 1
       }
-      plotOutput("allelePlot", height = nrSubjects*input$plotHeight, width = input$plotWidth)
+      plotOutput("allelePlot", height = screen_height(nrSubjects*input$plotHeight), width = input$plotWidth)
     }
   })
   output$ui_info <- renderUI({
@@ -4872,7 +4888,7 @@ server <- function(input, output, session) {
       plotOutput("snvplot", height = input$plotHeight, width = input$plotWidth)
     }
     else{
-      plotOutput("snvplot", height = (plot_rows_no_col()-1)*input$plotHeight, width = input$plotWidth)
+      plotOutput("snvplot", height = screen_height((plot_rows_no_col()-1)*input$plotHeight), width = input$plotWidth)
     }
   })
   output$ui_SizeFreq <- renderUI({
@@ -4882,7 +4898,7 @@ server <- function(input, output, session) {
       ##overwrite with number of groups
       plots = length(input$multiGroupReplicateOrder)
     }
-    plotOutput("SizeFreq", height = plots*input$plotHeight, width = input$plotWidth)
+    plotOutput("SizeFreq", height = screen_height(plots*input$plotHeight), width = input$plotWidth)
   })
   
   sizeFreqData <- reactive({
