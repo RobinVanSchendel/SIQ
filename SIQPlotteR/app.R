@@ -128,15 +128,22 @@ siq_version <- function(version_file = "VERSION"){
 }
 SIQ_VERSION <- siq_version()
 
-## HeatmapEnds with grouping: per target, group and position the mean of the samples' fractions,
-## a sample without an event at that position counting as 0. samples_data holds every sample to
-## average over. With relative = TRUE each sample is first scaled to its own total, so samples
-## without any event have no distribution and are left out of the mean
+## The groups of a column in the order of the sort list, also when that list is not (yet) up to date
+sorted_groups <- function(values, order){
+  groups = sort(unique(as.character(values)))
+  c(intersect(order, groups), setdiff(groups, order))
+}
+
+## HeatmapEnds and HeatmapTwoEnds with grouping: per target, group and position (one column, or
+## start and end) the mean of the samples' fractions, a sample without an event at that position
+## counting as 0. samples_data holds every sample to average over. With relative = TRUE each sample
+## is first scaled to its own total, so samples without any event have no distribution and are left
+## out of the mean
 group_end_fractions <- function(data, samples_data, position, group, relative){
   id_cols = unique(c("Subject", group, "Alias"))
   group_cols = unique(c("Subject", group))
   per_sample = data %>% ungroup() %>%
-    filter(!is.na(.data[[group]]), !is.na(.data[[position]])) %>%
+    filter(!is.na(.data[[group]]), if_all(all_of(position), ~ !is.na(.x))) %>%
     group_by(across(all_of(c(id_cols, position)))) %>%
     summarise(fraction = sum(fraction, na.rm = TRUE), .groups = "drop") %>%
     filter(fraction > 0)
@@ -2452,8 +2459,21 @@ server <- function(input, output, session) {
     req(filter_in_data())
     req(input$Aliases)
     data = filter_in_data()
-    calculation = data %>% group_by(Alias, Subject, delRelativeStartTD, delRelativeEndTD) %>% summarise(total_fraction = sum(fraction))
-    calculation
+    ##one panel per sample, or per group of samples
+    panel_column = "Alias"
+    grouped = is_grouped()
+    if(grouped){
+      panel_column = get_group_column()
+      req(panel_column %in% colnames(data))
+      calculation = group_end_fractions(data, data, c("delRelativeStartTD", "delRelativeEndTD"),
+                                        panel_column, relative = FALSE) %>%
+        rename(total_fraction = fraction)
+      calculation[[panel_column]] = factor(calculation[[panel_column]],
+                                           levels = sorted_groups(data[[panel_column]], input$multiGroupReplicateOrder))
+    } else{
+      calculation = data %>% group_by(Alias, Subject, delRelativeStartTD, delRelativeEndTD) %>% summarise(total_fraction = sum(fraction))
+    }
+    list(data = calculation, panel_column = panel_column, grouped = grouped)
   })
   
   heatmapEndData_data <- reactive({
@@ -2478,10 +2498,7 @@ server <- function(input, output, session) {
       relative = input$HeatmapEndsRelative == "relative"
       counts1 = group_end_fractions(data, all_data, "delRelativeStartTD", row_column, relative)
       counts2 = group_end_fractions(data, all_data, "delRelativeEndTD", row_column, relative)
-      ##the sorted groups, also when the order list is not (yet) up to date
-      groups = sort(unique(as.character(all_data[[row_column]])))
-      order = input$multiGroupReplicateOrder
-      row_order = c(intersect(order, groups), setdiff(groups, order))
+      row_order = sorted_groups(all_data[[row_column]], input$multiGroupReplicateOrder)
     } else{
       counts1 = data %>% group_by(Alias, Subject, delRelativeStartTD) %>% summarise(fraction = sum(fraction))
       counts2 = data %>% group_by(Alias, Subject, delRelativeEndTD) %>% summarise(fraction = sum(fraction))
@@ -2507,15 +2524,19 @@ server <- function(input, output, session) {
   output$outcomeHeatmapStartEnd <- renderPlot({
     req(heatmapStartEndData_data())
     
-    data = heatmapStartEndData_data()
-    ggplot(data, aes(x = delRelativeStartTD , y = delRelativeEndTD , fill = total_fraction )) +
+    result = heatmapStartEndData_data()
+    plot = ggplot(result$data, aes(x = delRelativeStartTD , y = delRelativeEndTD , fill = total_fraction )) +
       geom_tile() +
-      facet_wrap(Alias ~ Subject) +
+      facet_wrap(unique(c(result$panel_column, "Subject"))) +
       ##perhaps change later
       #scale_fill_gradientn(colours = c("white", "black", "red")) +
       scale_fill_viridis_c() +
       theme_object() +
       NULL
+    if(result$grouped){
+      plot = plot + labs(fill = "mean fraction")
+    }
+    plot
   })
   
   
@@ -6031,7 +6052,7 @@ server <- function(input, output, session) {
     }
     
     allowedTabs <- c("Type","Homology","1bp insertion","Tornado",
-                     "Efficiency","Target","Size","Alleles","Diversity","HeatmapEnds")
+                     "Efficiency","Target","Size","Alleles","Diversity","HeatmapEnds","HeatmapTwoEnds")
     
     if (!(input$tabs %in% allowedTabs)) {
       return(NULL)
