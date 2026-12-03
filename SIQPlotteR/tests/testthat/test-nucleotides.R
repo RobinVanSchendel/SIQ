@@ -96,3 +96,26 @@ test_that("nucleotide_layout does not widen when the letters would not fit anywa
   expect_false(is.null(nucleotide_layout(c(700, 700), 150, 1000, letter_width = 0.65)))
   expect_null(nucleotide_layout(c(700, 700), 150, 1000, letter_width = 0.8))
 })
+
+suppressMessages(library(ggplot2))
+add_target_sites <- load_app_function("add_target_sites")
+
+test_that("the target site lines stop at the top row and leave room for their labels", {
+  ## target a has 3 rows, target b has 1
+  counts <- data.frame(Subject = c("a", "a", "a", "b"), Alias = c("x", "y", "z", "x"),
+                       pos = 0:3, fraction = 1)
+  markers <- data.frame(Subject = c("a", "b"), x = 0.5, label = "0")
+  plot <- ggplot(counts, aes(x = pos, y = Alias, fill = fraction)) + geom_tile() +
+    facet_wrap(Subject ~ ., ncol = 1, scales = "free")
+  built <- ggplot_build(add_target_sites(plot, markers, counts, "Alias", 12, 600))
+  segments <- built$data[[2]]
+  expect_equal(as.numeric(segments$yend), c(3.5, 1.5))
+  ## the panel reaches from 0.6 below the first row to some room above the line
+  for(panel in 1:2){
+    range_y <- built$layout$panel_params[[panel]]$y.range
+    rows <- c(3, 1)[panel]
+    expect_equal(range_y[1], 0.4)
+    room <- (12 + 4) * 3 / ((600 - 60) / 2 - 60 - 16)
+    expect_equal(range_y[2], rows + 0.6 + room)
+  }
+})

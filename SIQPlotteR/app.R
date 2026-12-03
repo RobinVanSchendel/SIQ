@@ -219,6 +219,30 @@ nucleotide_layout <- function(n_positions, label_width, width, letter_width = 0.
   list(width = width, widths = label_width + n_positions * per_position, per_position = per_position)
 }
 
+## A dashed line at every target site, with its position above it. The lines stop at the top row and
+## some room is made above that row for the labels
+add_target_sites <- function(plot, markers, counts, row_column, font, plot_height){
+  if(nrow(markers) == 0) return(plot)
+  label = geom_text(data = markers, aes(x = x, label = label), y = Inf, inherit.aes = FALSE,
+                    vjust = 1.2, colour = "darkorange3", fontface = "bold", size = font * 0.85 / .pt)
+  ##rows at numbers rather than names have no known top, there the lines span the whole panel
+  if(is.numeric(counts[[row_column]])){
+    return(plot + geom_vline(data = markers, aes(xintercept = x), linetype = "dashed",
+                             colour = "darkorange") + label)
+  }
+  rows = tapply(as.character(counts[[row_column]]), as.character(counts$Subject),
+                function(x) length(unique(x)))
+  markers$top = as.numeric(rows[as.character(markers$Subject)]) + 0.5
+  ##estimated height of one panel, without its title and x axis
+  panel_height = (plot_height - 60) / length(rows) - 60
+  room = (font + 4) * max(rows) / max(20, panel_height - font - 4)
+  plot +
+    geom_segment(data = markers, aes(x = x, xend = x, y = -Inf, yend = top), inherit.aes = FALSE,
+                 linetype = "dashed", colour = "darkorange") +
+    label +
+    scale_y_discrete(expand = expansion(add = c(0.6, 0.6 + room)))
+}
+
 ## The colours IGV uses for the nucleotides
 nucleotide_colours <- c(A = "#009600", C = "#0000FF", G = "#D17105", T = "#FF0000")
 
@@ -2686,25 +2710,6 @@ server <- function(input, output, session) {
     if(!is.null(layout)) c(layout, list(letter_width = letter_width, font = font))
   })
   
-  ##a dashed line at every target site, labelled in some extra room above the top row
-  add_target_sites <- function(plot, markers, counts, row_column){
-    if(nrow(markers) == 0) return(plot)
-    font = if(is.null(input$theme_font)) 12 else input$theme_font
-    rows_per_panel = max(tapply(as.character(counts[[row_column]]), as.character(counts$Subject),
-                                function(x) length(unique(x))))
-    n_panels = length(unique(counts$Subject))
-    panel_height = (input$plotHeight - 80) / n_panels - 20
-    plot = plot +
-      geom_vline(data = markers, aes(xintercept = x), linetype = "dashed", colour = "darkorange") +
-      geom_text(data = markers, aes(x = x, label = label), y = Inf, inherit.aes = FALSE,
-                vjust = 1.2, colour = "darkorange3", fontface = "bold", size = font * 0.85 / .pt)
-    if(!is.numeric(counts[[row_column]])){
-      room = (font + 4) * rows_per_panel / max(20, panel_height - font - 4)
-      plot = plot + scale_y_discrete(expand = expansion(add = c(0.6, 0.6 + room)))
-    }
-    plot
-  }
-  
   ##a tick at every position and, where there is room for them, the nucleotides of each target
   ##under the ticks of its panel
   add_nucleotides <- function(plot, labels, limits, layout){
@@ -2799,10 +2804,11 @@ server <- function(input, output, session) {
     }
     if(isTRUE(input$HeatmapEnds_target_sites)){
       sites = target_sites(in_data())
+      font = if(is.null(input$theme_font)) 12 else input$theme_font
       plot1 = add_target_sites(plot1, site_markers(sites, counts1, "delRelativeStartTD", "left", limits),
-                               counts1, row_column)
+                               counts1, row_column, font, input$plotHeight)
       plot2 = add_target_sites(plot2, site_markers(sites, counts2, "delRelativeEndTD", "right", limits),
-                               counts2, row_column)
+                               counts2, row_column, font, input$plotHeight)
     }
     layout = heatmap_end_layout()
     if(isTRUE(input$HeatmapEnds_nucleotides)){
