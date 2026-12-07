@@ -134,3 +134,17 @@ test_that("every panel gets room for its label according to its own number of ro
   ## one tall panel needs only a small share
   expect_equal(above_line(build_sites(c(a = 22), 600), 1), (12 + 4) / (600 - 60 - 60))
 })
+
+test_that("the bottom strand gives the complementary nucleotide at the same positions", {
+  refs <- reference_sequences(rows)
+  counts <- data.frame(Subject = "ref", pos = c(-1, 2))
+  top <- nucleotide_labels(refs, counts, "pos", "left")
+  bottom <- nucleotide_labels(refs, counts, "pos", "left", strand = "bottom")
+  expect_equal(bottom$position, top$position)
+  expect_equal(bottom$base, c("C", "A", "T", "G"))
+  expect_equal(nucleotide_labels(refs, counts, "pos", "right", strand = "bottom")$base, c("A", "T", "G", "C"))
+  ## anything but A, C, G and T stays as it is
+  other <- data.frame(Subject = "ref", Raw = "ANGT", offset = 1)
+  expect_equal(nucleotide_labels(other, counts, "pos", "left", limits = c(0, 1), strand = "bottom")$base,
+               c("T", "N"))
+})

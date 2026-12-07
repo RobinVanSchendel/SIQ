@@ -147,8 +147,9 @@ reference_sequences <- function(df){
 ## The nucleotides along the HeatmapEnds x axis of every target, over limits when given and
 ## otherwise over the target's own positions. A position is the junction between nucleotides
 ## offset + position and offset + position + 1: side "left" gives the one before the junction
-## (the end of the left flank), "right" the one after it (the start of the right flank)
-nucleotide_labels <- function(refs, counts, position, side, limits = NULL){
+## (the end of the left flank), "right" the one after it (the start of the right flank). The reference
+## is the top strand; strand "bottom" gives the complementary nucleotide at the same positions
+nucleotide_labels <- function(refs, counts, position, side, limits = NULL, strand = "top"){
   labels = lapply(unique(as.character(counts$Subject)), function(subject){
     ref = refs[refs$Subject == subject, ]
     range_x = if(is.null(limits)) counts[[position]][counts$Subject == subject] else limits
@@ -157,8 +158,9 @@ nucleotide_labels <- function(refs, counts, position, side, limits = NULL){
     positions = seq(ceiling(min(range_x)), floor(max(range_x)))
     index = ref$offset + positions + (if(side == "right") 1 else 0)
     inside = index >= 1 & index <= nchar(ref$Raw)
-    data.frame(Subject = rep(subject, sum(inside)), position = positions[inside],
-               base = substring(ref$Raw, index[inside], index[inside]))
+    base = substring(ref$Raw, index[inside], index[inside])
+    if(identical(strand, "bottom")) base = chartr("ACGT", "TGCA", base)
+    data.frame(Subject = rep(subject, sum(inside)), position = positions[inside], base = base)
   })
   bind_rows(labels)
 }
@@ -1004,7 +1006,11 @@ ui <- fluidPage(
         checkboxInput("HeatmapEnds_nucleotides", "Show every position with its nucleotide", value = TRUE),
         conditionalPanel(
           condition = "input.HeatmapEnds_nucleotides",
-          checkboxInput("HeatmapEnds_nucleotide_colours", "Colour the nucleotides (IGV colours)", value = TRUE)
+          checkboxInput("HeatmapEnds_nucleotide_colours", "Colour the nucleotides (IGV colours)", value = TRUE),
+          radioButtons("HeatmapEnds_strand_left", "Strand shown under the left plot:",
+                       c("top", "bottom"), inline = TRUE),
+          radioButtons("HeatmapEnds_strand_right", "Strand shown under the right plot:",
+                       c("top", "bottom"), inline = TRUE)
         ),
         checkboxInput("HeatmapEnds_target_sites", "Mark the target sites", value = TRUE),
         checkboxInput("HeatmapEnds_difference", "Show the difference from control rows", value = FALSE),
@@ -3024,10 +3030,19 @@ server <- function(input, output, session) {
       }
     }
     if(!is.null(layout)){
-      plot1 = add_nucleotides(plot1, nucleotide_labels(refs, counts1, "delRelativeStartTD", "left", limits$left),
+      plot1 = add_nucleotides(plot1, nucleotide_labels(refs, counts1, "delRelativeStartTD", "left", limits$left,
+                                                       input$HeatmapEnds_strand_left),
                               limits$left, layout)
-      plot2 = add_nucleotides(plot2, nucleotide_labels(refs, counts2, "delRelativeEndTD", "right", limits$right),
+      plot2 = add_nucleotides(plot2, nucleotide_labels(refs, counts2, "delRelativeEndTD", "right", limits$right,
+                                                       input$HeatmapEnds_strand_right),
                               limits$right, layout)
+      ##say it on the plot, as the letters alone do not show which strand they are of
+      if(identical(input$HeatmapEnds_strand_left, "bottom")){
+        plot1 = plot1 + labs(x = "delRelativeStartTD (nucleotides of the bottom strand)")
+      }
+      if(identical(input$HeatmapEnds_strand_right, "bottom")){
+        plot2 = plot2 + labs(x = "delRelativeEndTD (nucleotides of the bottom strand)")
+      }
     } else if(!is.null(limits)){
       ##half a position extra on both sides, otherwise the outermost columns are cut off
       plot1 = plot1 + scale_x_continuous(limits = limits$left + c(-0.5, 0.5))
