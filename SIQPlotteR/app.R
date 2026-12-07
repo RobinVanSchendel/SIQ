@@ -294,12 +294,19 @@ shown_values <- function(counts, position, value, limits = NULL){
   counts[[value]][inside]
 }
 
-## The end of the colour scale that the left and right HeatmapEnds plot share: the number asked for,
-## or otherwise the largest value shown, in either direction
+## The end of a HeatmapEnds colour scale: the number asked for, or otherwise the largest value shown,
+## in either direction
 colour_scale_maximum <- function(values, wanted = NULL){
   if(length(wanted) == 1 && is.finite(wanted) && wanted > 0) return(wanted)
   largest = max(0, abs(values[is.finite(values)]))
   if(largest > 0) largest else 1
+}
+
+## The end of the colour scale of the left and of the right HeatmapEnds plot. Shared, both get the
+## same, which may be a number asked for. Otherwise each ends at its own largest value
+colour_scale_maxima <- function(left, right, shared, wanted = NULL){
+  if(shared) return(rep(colour_scale_maximum(c(left, right), wanted), 2))
+  c(colour_scale_maximum(left), colour_scale_maximum(right))
 }
 
 ## The matrix of the Outcomes heatmap: a row per sample, a column per outcome, holding the log2
@@ -1024,8 +1031,12 @@ ui <- fluidPage(
                          "white, blue")
                        )
         ),
-        numericInput("HeatmapEnds_colour_max", "Colour scale maximum (empty: automatic):",
-                     value = NA, min = 0, step = 0.05),
+        checkboxInput("HeatmapEnds_shared_scale", "One colour scale for both plots", value = TRUE),
+        conditionalPanel(
+          condition = "input.HeatmapEnds_shared_scale",
+          numericInput("HeatmapEnds_colour_max", "Colour scale maximum (empty: automatic):",
+                       value = NA, min = 0, step = 0.05)
+        ),
         downloadButton('exportheatmapEnd','Download PDF')
       ),
       conditionalPanel(
@@ -2937,28 +2948,30 @@ server <- function(input, output, session) {
     value = data$value
     limits = heatmap_end_limits()
 
-    ##one colour scale for both plots, so a colour means the same left and right
-    shown = c(shown_values(counts1, "delRelativeStartTD", value, limits$left),
-              shown_values(counts2, "delRelativeEndTD", value, limits$right))
-    top = colour_scale_maximum(shown, input$HeatmapEnds_colour_max)
-    if(data$difference){
-      gradient = scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", midpoint = 0,
-                                      limits = c(-top, top), oob = scales::squish)
-    } else{
+    ##one colour scale for both plots, so that a colour means the same left and right, or one each
+    shown1 = shown_values(counts1, "delRelativeStartTD", value, limits$left)
+    shown2 = shown_values(counts2, "delRelativeEndTD", value, limits$right)
+    top = colour_scale_maxima(shown1, shown2, isTRUE(input$HeatmapEnds_shared_scale),
+                              input$HeatmapEnds_colour_max)
+    gradient = function(maximum){
+      if(data$difference){
+        return(scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", midpoint = 0,
+                                    limits = c(-maximum, maximum), oob = scales::squish))
+      }
       colours = if(input$HeatmapEnds_gradient == "white, black, red") c("white", "black", "red") else c("white", "blue")
-      gradient = scale_fill_gradientn(colours = colours, limits = c(0, top), oob = scales::squish)
+      scale_fill_gradientn(colours = colours, limits = c(0, maximum), oob = scales::squish)
     }
     row_column = data$row_column
     plot1 = ggplot(counts1, aes(x=delRelativeStartTD, y = .data[[row_column]] , fill = .data[[value]])) +
       geom_tile() +
       #scale_fill_viridis_c()
-      gradient +
+      gradient(top[1]) +
       theme_object()+
       labs(y = row_column)+
       NULL
     plot2 = ggplot(counts2, aes(x=delRelativeEndTD, y = .data[[row_column]] , fill = .data[[value]])) +
       geom_tile() +
-      gradient +
+      gradient(top[2]) +
       theme_object()+
       labs(y = row_column)+
       NULL
@@ -2982,7 +2995,9 @@ server <- function(input, output, session) {
         notes = paste("Some data is not displayed now, number of rows (",total_rows,")")
       }
     }
-    beyond = sum(abs(shown) > top * (1 + 1e-9), na.rm = TRUE)
+    ##only possible with a maximum asked for
+    beyond = sum(abs(shown1) > top[1] * (1 + 1e-9), na.rm = TRUE) +
+      sum(abs(shown2) > top[2] * (1 + 1e-9), na.rm = TRUE)
     if(beyond > 0){
       notes = c(notes, paste("Values beyond the colour scale maximum get its end colour (", beyond, ")"))
     }

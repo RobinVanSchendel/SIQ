@@ -63,3 +63,14 @@ test_that("colour_scale_maximum takes the number asked for, or the largest value
   expect_equal(colour_scale_maximum(c(0.1, 0.4), -1), 0.4)
   expect_equal(colour_scale_maximum(numeric(0), NULL), 1)
 })
+
+colour_scale_maxima <- load_app_function("colour_scale_maxima", list2env(list(colour_scale_maximum = colour_scale_maximum), parent = globalenv()))
+
+test_that("colour_scale_maxima gives both plots the same end, or each its own", {
+  expect_equal(colour_scale_maxima(c(0.1, 0.8), c(0.2, 0.3), TRUE), c(0.8, 0.8))
+  expect_equal(colour_scale_maxima(c(0.1, 0.8), c(0.2, 0.3), TRUE, 0.5), c(0.5, 0.5))
+  expect_equal(colour_scale_maxima(c(0.1, 0.8), c(-0.4, 0.3), FALSE), c(0.8, 0.4))
+  ## a maximum asked for belongs to the shared scale only
+  expect_equal(colour_scale_maxima(0.8, 0.3, FALSE, 0.5), c(0.8, 0.3))
+  expect_equal(colour_scale_maxima(0.8, numeric(0), FALSE), c(0.8, 1))
+})
