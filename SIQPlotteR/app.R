@@ -405,6 +405,25 @@ group_end_fractions <- function(data, samples_data, position, group, relative){
     mutate(fraction = fraction / samples)
 }
 
+## Targeting efficiency per sample: all reads (n), mutant reads (wt) and the mutant fraction (mut).
+## A sample with only wild-type reads stays in, with a fraction of 0.
+mutation_fraction <- function(df, groups){
+  total = df %>% group_by(across(all_of(groups))) %>% dplyr::count(wt = countEvents)
+  mutant = df[df$Type != "WT",] %>% group_by(across(all_of(groups))) %>%
+    dplyr::count(wt = countEvents, name = "wt")
+  out = merge(total, mutant, by = groups, all.x = TRUE)
+  out$wt[is.na(out$wt)] = 0
+  out$mut = out$wt / out$n
+  out
+}
+
+## mean and standard error of the mean per group; a group of one sample has no SEM (NA)
+mean_sem <- function(df, groups, value){
+  df %>% group_by(across(all_of(groups))) %>%
+    summarise(samples = n(), mean = mean(.data[[value]]),
+              sem = sd(.data[[value]]) / sqrt(n()), .groups = "drop")
+}
+
 ## "Assume single target": give every row the same Subject, returning a copy so the loaded data
 ## stays intact. Samples that share a name across targets then count as one sample.
 apply_single_target <- function(df, enabled, name = "Single target"){
@@ -699,8 +718,13 @@ ui <- fluidPage(
       ),
       conditionalPanel(
         condition = "input.tabs == 'Efficiency'",
-        checkboxInput(inputId = "mutFreqBoxPlot", label = "Show boxplot",value = T),
-        checkboxInput(inputId = "mutFreqViolinPlot", label = "Show violin", value = T),
+        checkboxInput(inputId = "mutFreqBarPlot", label = "Show bar (mean ± SEM)", value = F),
+        conditionalPanel(
+          condition = "!input.mutFreqBarPlot",
+          checkboxInput(inputId = "mutFreqBoxPlot", label = "Show boxplot",value = T),
+          checkboxInput(inputId = "mutFreqViolinPlot", label = "Show violin", value = T)
+        ),
+        checkboxInput(inputId = "mutFreqColour", label = "A colour per group", value = F),
         checkboxInput(inputId = "mutFreqTableSummary", label = "Show data summary", value = T)
       ),
       ##diversity plot only ###
@@ -5980,19 +6004,12 @@ server <- function(input, output, session) {
     df = filter_in_data()
     #Get the totals
     if(is_grouped()){
-      groups = c("Subject","Alias", get_group_column())
-      dfFraction = df %>% group_by_at(groups) %>% dplyr::count(wt=countEvents)
-      dfMutFraction = df[df$Type != "WT",] %>% group_by_at(groups) %>% count (wt = countEvents, name = "wt")
-      df = merge(dfFraction, dfMutFraction, by=groups)
-      df$mut = df$wt/df$n
+      df = mutation_fraction(df, c("Subject","Alias", get_group_column()))
       ##set factor
       df[[get_group_column()]] = factor(df[[get_group_column()]], levels = input$multiGroupReplicateOrder)
       return(df)
     } else{
-      dfFraction = df %>% group_by(Subject, Alias) %>% dplyr::count(wt=countEvents)
-      dfMutFraction = df[df$Type != "WT",] %>% group_by(Subject, Alias) %>% count (wt = countEvents, name = "wt")
-      df = merge(dfFraction, dfMutFraction, by=c("Subject","Alias"))
-      df$mut = df$wt/df$n
+      df = mutation_fraction(df, c("Subject","Alias"))
       ##set factor
       df$Alias = factor(df$Alias, levels = input$multiGroupOrder)
       return(df)
@@ -6010,6 +6027,7 @@ server <- function(input, output, session) {
       dfMutFreq = dfMutFreq %>% group_by_at(groups) %>%
         summarise(Samples = n(),
                   Mean = mean(mut_fraction),
+                  SEM = sd(mut_fraction) / sqrt(n()),
                   Median = median(mut_fraction),
                   Min = min(mut_fraction),
                   Max = max(mut_fraction)
@@ -6027,19 +6045,36 @@ server <- function(input, output, session) {
   output$mutFreq <- renderPlot({
     req(mutFreqData())
     dfMutFreq = mutFreqData()
+    faceted = input$facet_wrap == TRUE && "Subject" %in% colnames(dfMutFreq)
     #Get the totals
     if(is_grouped()){
-      plot <- ggplot(dfMutFreq, aes(x=!!as.symbol(get_group_column()), y = mut, fill = !!as.symbol(get_group_column())))
-      
-      if(input$mutFreqViolinPlot){
-        plot <- plot + geom_violin(trim = FALSE, alpha = 0.5) # Violin plot with transparency
+      group = as.symbol(get_group_column())
+      plot <- ggplot(dfMutFreq, aes(x=!!group, y = mut))
+      if(input$mutFreqColour){
+        plot <- plot + aes(fill = !!group)
       }
-      
-      if(input$mutFreqBoxPlot){
-        plot <- plot + geom_boxplot(width = 0.1, color = "black", fill = "white", alpha = 0.7)   # Distinct boxplot
+      ##without a colour per group the bars and violins are all grey
+      grey_fill = if(input$mutFreqColour) list() else list(fill = "grey80")
+
+      if(input$mutFreqBarPlot){
+        ##one bar per facet and group
+        means = mean_sem(dfMutFreq, c(if(faceted) "Subject", get_group_column()), "mut")
+        plot <- plot +
+          do.call(geom_col, c(list(data = means, mapping = aes(y = mean), width = 0.7), grey_fill)) +
+          geom_errorbar(data = means, aes(y = mean, ymin = mean - sem, ymax = mean + sem),
+                        width = 0.35, na.rm = TRUE)
+      } else {
+        if(input$mutFreqViolinPlot){
+          plot <- plot + do.call(geom_violin, c(list(trim = FALSE, alpha = 0.5), grey_fill)) # Violin plot with transparency
+        }
+
+        if(input$mutFreqBoxPlot){
+          plot <- plot + geom_boxplot(width = 0.1, color = "black", fill = "white", alpha = 0.7)   # Distinct boxplot
+        }
       }
       plot <- plot +
-        geom_jitter(width = 0.2, size = 1.5, alpha = 0.6) +
+        ##height = 0 keeps every point at its own value
+        geom_jitter(width = 0.2, height = 0, size = 1.5, alpha = 0.6) +
         scale_y_continuous(limits = c(0, 1), expand = c(0, 0)) +
         theme(legend.position = "none") +  # Remove legend
         labs(y = "Mutagenic fraction") +
@@ -6055,13 +6090,13 @@ server <- function(input, output, session) {
         theme_object() +
         NULL
     }
-    if(input$facet_wrap == TRUE && "Subject" %in% colnames(dfMutFreq)){
+    if(faceted){
       plot <- plot + facet_grid(~Subject, scales = "free_x", space = "free_x")
     }
     plot
-    
+
   })
-  
+
   output$snvplot <- renderPlot({
     req(filter_in_data())
     req(input$Aliases)
