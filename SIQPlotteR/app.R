@@ -424,6 +424,27 @@ mean_sem <- function(df, groups, value){
               sem = sd(.data[[value]]) / sqrt(n()), .groups = "drop")
 }
 
+## Database tab, Experiments: the experiments of the given owners that have a sample from one of the
+## given runs. An empty owners or runs means no filter on that column.
+filter_experiments <- function(experiments, exp_samples, owners = NULL, runs = NULL){
+  if(length(owners) > 0){
+    experiments <- experiments[experiments$owner %in% owners, , drop = FALSE]
+  }
+  if(length(runs) > 0){
+    ids <- unique(exp_samples$experiment_id[exp_samples$run %in% runs])
+    experiments <- experiments[experiments$id %in% ids, , drop = FALSE]
+  }
+  experiments
+}
+
+## the runs the samples of each experiment come from, as one text per experiment ("run1, run2")
+experiment_runs <- function(experiments, exp_samples){
+  vapply(experiments$id, function(id){
+    runs <- exp_samples$run[exp_samples$experiment_id == id]
+    paste(sort(unique(runs[!is.na(runs) & runs != ""])), collapse = ", ")
+  }, character(1))
+}
+
 ## "Assume single target": give every row the same Subject, returning a copy so the loaded data
 ## stays intact. Samples that share a name across targets then count as one sample.
 apply_single_target <- function(df, enabled, name = "Single target"){
@@ -1464,6 +1485,18 @@ ui <- fluidPage(
                     tabPanel("Experiments",
                     br(),
                     h4("Experiments"),
+                    fluidRow(
+                      column(4, pickerInput("siq_exp_filter_owner", "Owner:",
+                        choices = NULL, multiple = TRUE,
+                        options = list(`actions-box` = TRUE, `live-search` = TRUE,
+                                       `selected-text-format` = "count > 3",
+                                       `none-selected-text` = "All owners"))),
+                      column(4, pickerInput("siq_exp_filter_run", "Run:",
+                        choices = NULL, multiple = TRUE,
+                        options = list(`actions-box` = TRUE, `live-search` = TRUE,
+                                       `selected-text-format` = "count > 3",
+                                       `none-selected-text` = "All runs")))
+                    ),
                     DT::dataTableOutput("siq_exp_table"),
                     hr(),
                     uiOutput("siq_exp_details"),
@@ -1910,20 +1943,42 @@ server <- function(input, output, session) {
 
     # ── experiments ──
 
+    ## nothing selected in the Owner or Run picker means every experiment; a refresh keeps
+    ## the selections that still exist
+    observe({
+      st <- siq_db_state()
+      owners <- sort(unique(st$experiments$owner[!is.na(st$experiments$owner) & st$experiments$owner != ""]))
+      runs   <- sort(unique(st$exp_samples$run[!is.na(st$exp_samples$run) & st$exp_samples$run != ""]))
+      updatePickerInput(session, "siq_exp_filter_owner", choices = owners,
+                        selected = intersect(isolate(input$siq_exp_filter_owner), owners))
+      updatePickerInput(session, "siq_exp_filter_run", choices = runs,
+                        selected = intersect(isolate(input$siq_exp_filter_run), runs))
+    })
+
+    siq_exp_filtered <- reactive({
+      st <- siq_db_state()
+      filter_experiments(st$experiments, st$exp_samples,
+                         input$siq_exp_filter_owner, input$siq_exp_filter_run)
+    })
+
     output$siq_exp_table <- DT::renderDataTable({
-      ex <- siq_db_state()$experiments %>%
-        mutate(status = ifelse(is.na(final_at), "open", "final")) %>%
-        select(name, owner, samples = n_samples, status, updated = updated_at)
+      st <- siq_db_state()
+      filtered <- siq_exp_filtered()
+      ex <- filtered %>%
+        mutate(status = ifelse(is.na(final_at), "open", "final"),
+               runs = experiment_runs(filtered, st$exp_samples)) %>%
+        select(name, owner, samples = n_samples, runs, status, updated = updated_at)
       DT::datatable(ex,
         rownames  = FALSE,
         selection = list(mode = "single", selected = if(nrow(ex) > 0) 1 else NULL),
         options   = list(pageLength = 25, dom = "ftip", scrollX = TRUE))
     })
 
+    ## the row numbers of the table refer to the filtered experiments
     siq_exp_selected <- reactive({
       row <- input$siq_exp_table_rows_selected
       req(length(row) == 1)
-      siq_db_state()$experiments[row, ]
+      siq_exp_filtered()[row, ]
     })
 
     siq_exp_samples <- reactive({
