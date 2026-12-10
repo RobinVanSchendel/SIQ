@@ -7,6 +7,9 @@
 #                 otherwise the newest one.
 # output_path_map (optional) rewrites the start of the SIQ output paths stored in the DB,
 # for machines where that share is mounted somewhere else.
+# state_path (optional) is a writable folder where saved plots are kept (the "Saved plots" tab:
+# every PDF export stores its settings and data there). Keep it outside the app folder, so a
+# deploy does not remove it. Without it, or without a readable database, plots are not saved.
 # Use single quotes around paths with backslashes.
 
 siq_db:
@@ -15,6 +18,7 @@ siq_db:
     output_path_map:
       from: '\\fileserver\share\'
       to: /mnt/share/
+    state_path: /mnt/share/SIQPlotteR_saved_plots
 
   windows:
     snapshot_dir: 'X:\path\to\snapshots'

@@ -103,22 +103,12 @@ if(!require(RSQLite)){
   install.packages("RSQLite", repos = "https://mirror.lyrahosting.com/CRAN/")
   library(RSQLite)
 }
-if(!require(shinyauthr)){
-  install.packages("shinyauthr", repos = "https://mirror.lyrahosting.com/CRAN/")
-  library(shinyauthr)
-}
-if(!require(sodium)){
-  install.packages("sodium", repos = "https://mirror.lyrahosting.com/CRAN/")
-  library(sodium)
-}
 #if(!require(heatmaply)){
 #  install.packages("heatmaply", repos = "https://mirror.lyrahosting.com/CRAN/")
 #  library(heatmaply)
 #}
 
-
-
-source("user_base.R")
+source("saved_views.R")
 
 ## SIQPlotteR is released together with SIQ, so it reports SIQ's version. The VERSION file is
 ## generated from siq.version in SIQ/pom.xml by the Maven build (the server only receives this folder).
@@ -585,6 +575,29 @@ siq_db_available <- !is.null(siq_db_path) && tryCatch({
   FALSE
 })
 
+## Saved plots ("Saved plots" tab): only with a readable database and a writable state_path
+## in config.yml. Shiny's server-side bookmarks are kept there instead of in the app folder,
+## so a deploy does not wipe them. Shiny Server refuses saving to the server unless both
+## interfaces are given, so they are always set.
+set_state_path(siq_db_config$state_path)
+BOOKMARKS_ENABLED <- siq_db_available && bookmark_state_ready()
+if(BOOKMARKS_ENABLED){
+  message("[saved plots] stored in ", state_path())
+  enableBookmarking("server")
+  shinyOptions(
+    save.interface = function(id, callback){
+      dir = bookmark_dir(id)
+      if(!dir.exists(dir)) dir.create(dir, recursive = TRUE, showWarnings = FALSE)
+      callback(dir)
+    },
+    load.interface = function(id, callback){
+      callback(bookmark_dir(id))
+    }
+  )
+} else if(siq_db_available){
+  message("[saved plots] no writable state_path in config.yml, saving plots is off")
+}
+
 ##Music DB name
 dbname = "data/MBCrisprMBAgain_1_1.db"
 dbnameSubScreen = "data/MBCrisprMBSubscreeen_Full_1.db"
@@ -619,18 +632,38 @@ MAXTORNADOS = 100
 
 
 # Define UI for application that draws a histogram
-ui <- fluidPage(
+## the UI is a function of `request` for saved plots: Shiny only puts the saved input values
+## in place while it builds the page for a request that carries ?_state_id_=...
+ui <- function(request) fluidPage(
 
   uiOutput("sidebar_width_css"),
 
-  # logout button
-  div(class = "pull-right", shinyauthr::logoutUI(id = "logout")),
+  ## the user name: the LDAP proxy (nginx) sends it back as a response header
+  if(BOOKMARKS_ENABLED) tags$script(HTML("
+    $(document).on('shiny:connected', function(){
+      var client = new XMLHttpRequest();
+      client.open('HEAD', window.location.pathname, true);
+      client.onreadystatechange = function(){
+        if(client.readyState === 4){
+          Shiny.setInputValue('USERNAME', client.getResponseHeader('xv-nginx-remote_user') || '');
+        }
+      };
+      client.send();
+    });
+    $(document).on('shiny:connected', function(){
+      Shiny.addCustomMessageHandler('siq_open_saved_plot', function(id){
+        window.location = window.location.pathname + '?_state_id_=' + encodeURIComponent(id);
+      });
+    });")),
 
   # Sidebar with a slider input for number of bins
   sidebarLayout(
     sidebarPanel(width = 4,
       #h1("SIQPlotteR"),
       img(src="SIQ_title.png",width=200),
+      if(BOOKMARKS_ENABLED)
+        actionButton("saved_plot_save", "Save current view", icon = icon("bookmark"),
+                     style = "width:100%; margin-bottom:8px;"),
       radioButtons(
         "data_input", "",
         choices = {
@@ -1576,17 +1609,25 @@ ui <- fluidPage(
                              shiny::tags$b("video tutorials "), a(href="https://github.com/RobinVanSchendel/SIQ", "here", target="_blank")),
                            p(paste0("SIQPlotteR Version - ", SIQ_VERSION, " (same as SIQ) created by Robin van Schendel")),
                            a(href="https://github.com/RobinVanSchendel/SIQ/releases","Download SIQ here", target="_blank")),
-                  tabPanel(
-                    id = 'login_tab',
-                    title = 'Login',
-                    shinyauthr::loginUI("login")
+                  if(BOOKMARKS_ENABLED) tabPanel("Saved plots",
+                    h3("Saved plots"),
+                    p("Every PDF export stores the settings and the data that produced it. Opening a saved plot ",
+                      "reloads the app with those settings and that data, so the figure can be made again or adjusted further. ",
+                      "Use 'Save current view' in the sidebar to save without exporting."),
+                    uiOutput("saved_plot_user"),
+                    checkboxInput("saved_plot_show_all", "Also show saved plots of other users", value = FALSE),
+                    actionButton("saved_plot_open",      "Open",      icon = icon("folder-open")),
+                    actionButton("saved_plot_rename",    "Rename",    icon = icon("pen")),
+                    actionButton("saved_plot_duplicate", "Duplicate", icon = icon("copy")),
+                    actionButton("saved_plot_delete",    "Delete",    icon = icon("trash")),
+                    actionButton("saved_plot_refresh",   "Refresh",   icon = icon("sync")),
+                    br(), br(),
+                    DT::dataTableOutput("saved_plots_table")
                   ),
-                  selected = selected_tab
+                  ## the tab is not restored by Shiny itself
+                  selected = restoreInput("tabs", selected_tab)
       )
     )
-  ),
-  fluidRow(
-    tableOutput("your_data")
   )
 )
 
@@ -1603,21 +1644,332 @@ server <- function(input, output, session) {
     )))
   })
 
-  
-  credentials <- shinyauthr::loginServer(
-    id = "login",
-    data = user_base,
-    user_col = user,
-    pwd_col = password,
-    sodium_hashed = TRUE,
-    log_out = reactive(logout_init())
-  )
-  
-  # Logout to hide
-  logout_init <- shinyauthr::logoutServer(
-    id = "logout",
-    active = reactive(credentials()$user_auth)
-  )
+
+  ## ── Saved plots: state shared with the bookmark callbacks at the end ──
+  ## name and origin of the saved view that is about to be written
+  pending_bookmark <- reactiveVal(NULL)
+  ## saved values that only fit once the data is loaded (BOOKMARK_MANUAL_RESTORE). A value
+  ## stays here until its input shows it, or until it is clear that it will not fit
+  pending_restore <- reactiveVal(list())
+  ## the colours of a saved view; kept until the user picks another palette
+  restored_colours <- reactiveVal(list())
+  ## an uploaded file that came with a saved view: list(name, datapath)
+  restored_upload <- reactiveVal(NULL)
+  ## bumped after every write, so the Saved plots table reads the folder again
+  bookmark_refresh <- reactiveVal(0L)
+
+  ## the LDAP user, or "unknown" when the app runs outside the LUMC proxy
+  user_name <- function(){
+    user = isolate(input$USERNAME)
+    if(is.null(user) || !nzchar(user)){
+      request = session$request
+      user = c(request$HTTP_X_REMOTE_USER, request$HTTP_REMOTE_USER)[1]
+    }
+    if(is.null(user) || is.na(user) || !nzchar(user)) return("unknown")
+    user
+  }
+
+  ## the selection for an input whose choices come from the data: the saved value as far
+  ## as it is one of the choices, otherwise the normal default. The saved value is kept
+  ## either way: the choices may still be those of an earlier step (e.g. the targets
+  ## before the saved targets are selected)
+  restore_selection <- function(id, choices, default){
+    value = isolate(pending_restore())[[id]]
+    restore_choice(value, choices, default, id %in% BOOKMARK_ORDERED)
+  }
+
+  ## TRUE while a saved plot is being restored: the defaults for MUSIC data are then not applied
+  restoring <- reactiveVal(FALSE)
+
+  ## a saved value counts as restored once its input shows it, checked only once the data is
+  ## there (before that an input can show the saved value by chance) and after the observers
+  ## that fill the inputs (low priority)
+  observe({
+    pending = pending_restore()
+    if(length(pending) == 0){
+      if(isolate(restoring())) restoring(FALSE)
+      return()
+    }
+    req(loaded_data())
+    done = names(pending)[vapply(names(pending), function(id){
+      restore_done(pending[[id]], input[[id]], id %in% BOOKMARK_ORDERED)
+    }, logical(1))]
+    if(length(done) > 0) pending_restore(pending[setdiff(names(pending), done)])
+  }, priority = -10)
+
+  ## whatever could not be restored a minute after the data is there is let go, so it does
+  ## not keep overriding later changes
+  restore_deadline <- reactiveVal(NULL)
+  observeEvent(loaded_data(), {
+    if(length(pending_restore()) > 0 && is.null(restore_deadline())) restore_deadline(Sys.time() + 60)
+  })
+  observe({
+    deadline = restore_deadline()
+    req(deadline)
+    remaining = as.numeric(difftime(deadline, Sys.time(), units = "secs"))
+    if(remaining > 0){
+      invalidateLater(ceiling(remaining * 1000) + 100)
+      return()
+    }
+    left = isolate(pending_restore())
+    if(length(left) > 0) message("[saved plots] not restored: ", paste(names(left), collapse = ", "))
+    pending_restore(list())
+    restore_deadline(NULL)
+    restoring(FALSE)
+  })
+
+  ## new data chosen by the user: the saved values no longer apply
+  forget_restore <- function(){
+    pending_restore(list())
+    restoring(FALSE)
+  }
+
+  ## a PDF export that also saves the settings and data that made it (when saving is on)
+  pdf_download_handler <- function(filename, content){
+    downloadHandler(filename = filename, content = function(file){
+      content(file)
+      if(!BOOKMARKS_ENABLED || !file.exists(file) || file.size(file) == 0) return(invisible())
+      ## a download runs in a reactive context, so the view can be saved from here
+      tryCatch({
+        pending_bookmark(list(name = default_bookmark_name(isolate(input$tabs)),
+                              source = "pdf_export", file = filename()))
+        session$doBookmark()
+      }, error = function(e){
+        message("[saved plots] could not save the settings of ", filename(), ": ", conditionMessage(e))
+      })
+    })
+  }
+
+  ## the data a saved view was made from, as text for the Saved plots table
+  data_description <- function(){
+    switch(as.character(isolate(input$data_input)),
+      "1" = "Example data",
+      "2" = { f = isolate(upload_file()); if(is.null(f)) "Upload" else paste("Upload:", f$name) },
+      "6" = { s = isolate(siq_db_loaded_samples())
+              if(is.null(s)) "SIQ database"
+              else if("experiment" %in% colnames(s) && length(unique(s$experiment)) == 1)
+                paste0("Experiment ", s$experiment[1], " (", nrow(s), " samples)")
+              else paste0("SIQ database (", nrow(s), " samples)") },
+      "")
+  }
+
+  if(BOOKMARKS_ENABLED){
+
+    ## called just before Shiny writes input.rds and values.rds into <state path>/<id>
+    onBookmark(function(state){
+      state$exclude = bookmark_exclude_names(names(isolate(reactiveValuesToList(input))))
+      ## the data: the database samples, or the uploaded file (stored once)
+      data_input = as.character(isolate(input$data_input))
+      if(identical(data_input, "6")) state$values$db_samples = isolate(siq_db_loaded_samples())
+      if(identical(data_input, "2")){
+        f = isolate(upload_file())
+        if(!is.null(f)){
+          stored = store_upload(f$datapath, f$name)
+          if(is.null(stored)) message("[saved plots] the uploaded file could not be stored")
+          else state$values$upload = list(name = f$name, stored = stored)
+        }
+      }
+      wanted = isolate(pending_bookmark())
+      if(is.null(wanted)) wanted = list(name = default_bookmark_name(isolate(input$tabs)), source = "manual")
+      now = format(Sys.time(), "%Y-%m-%d %H:%M:%S")
+      write_bookmark_meta(basename(state$dir), list(
+        id       = basename(state$dir),
+        name     = wanted$name,
+        user     = user_name(),
+        tab      = isolate(input$tabs),
+        data     = data_description(),
+        file     = if(is.null(wanted$file)) "" else wanted$file,
+        source   = wanted$source,
+        renamed  = FALSE,
+        created  = now,
+        modified = now
+      ))
+      message("[saved plots] saved '", wanted$name, "' as ", basename(state$dir))
+    })
+
+    ## defining this replaces Shiny's "here is your bookmark URL" dialog
+    onBookmarked(function(url){
+      pending_bookmark(NULL)
+      prune_bookmarks(user_name())
+      bookmark_refresh(isolate(bookmark_refresh()) + 1L)
+      showNotification("Settings saved, see the 'Saved plots' tab.", type = "message")
+    })
+
+    ## runs before any output is drawn
+    onRestore(function(state){
+      ids = intersect(names(state$input), BOOKMARK_MANUAL_RESTORE)
+      pending_restore(state$input[ids])
+      restored_colours(state$input[grepl("Picker$", names(state$input))])
+      restoring(TRUE)
+      upload = state$values$upload
+      if(!is.null(upload)){
+        path = upload_path(upload$stored)
+        if(is.null(path)){
+          showNotification("The uploaded file of this saved plot is no longer there.", type = "error", duration = NULL)
+        } else {
+          restored_upload(list(name = upload$name, datapath = path))
+        }
+      }
+      message("[saved plots] restoring ", basename(state$dir), " (", length(ids), " value(s) applied by the server)")
+    })
+
+    ## runs once the restored page is in the browser
+    onRestored(function(state){
+      samples = state$values$db_samples
+      if(!is.null(samples) && nrow(samples) > 0){
+        siq_db_set_loaded(siq_db_load_files(samples), samples, restoring = TRUE)
+      }
+      meta = read_bookmark_meta(basename(state$dir))
+      showNotification(paste0("Opened: ", if(is.null(meta)) "saved plot" else meta_value(meta, "name", "saved plot")),
+                       type = "message")
+    })
+
+    ## a palette chosen by the user replaces the colours of the saved plot
+    observeEvent(input$colorPalette, {
+      restored_colours(list())
+    }, ignoreInit = TRUE)
+
+    output$saved_plot_user <- renderUI({
+      input$USERNAME
+      user = user_name()
+      if(user == "unknown"){
+        p(icon("exclamation-triangle"), " Your user name is not known here, so your plots are saved as 'unknown'.",
+          style = "color: #b94a48;")
+      } else {
+        p("Saved plots of ", strong(user), ".")
+      }
+    })
+
+    ## "Save current view" in the sidebar
+    observeEvent(input$saved_plot_save, {
+      showModal(modalDialog(
+        title = "Save current view",
+        textInput("saved_plot_save_name", "Name:", value = default_bookmark_name(isolate(input$tabs))),
+        footer = tagList(modalButton("Cancel"), actionButton("saved_plot_save_confirm", "Save")),
+        easyClose = TRUE
+      ))
+    })
+
+    observeEvent(input$saved_plot_save_confirm, {
+      name = input$saved_plot_save_name
+      removeModal()
+      if(is.null(name) || !nzchar(trimws(name))) name = default_bookmark_name(isolate(input$tabs))
+      pending_bookmark(list(name = trimws(name), source = "manual"))
+      session$doBookmark()
+    })
+
+    ## the table of saved views
+    saved_plots <- reactive({
+      bookmark_refresh()
+      input$USERNAME
+      df = list_bookmarks()
+      if(is.null(df) || nrow(df) == 0) return(NULL)
+      if(!isTRUE(input$saved_plot_show_all)) df = df[df$user == user_name(), , drop = FALSE]
+      if(nrow(df) == 0) return(NULL)
+      df
+    })
+
+    output$saved_plots_table <- DT::renderDataTable({
+      df = saved_plots()
+      validate(need(!is.null(df), "No saved plots yet. Export a PDF, or use 'Save current view'."))
+      DT::datatable(
+        data.frame(
+          Name        = df$name,
+          `Plot type` = df$tab,
+          Data        = df$data,
+          PDF         = df$file,
+          Saved       = df$created,
+          Owner       = df$user,
+          Origin      = ifelse(df$source == "pdf_export", "PDF export", "saved by hand"),
+          check.names = FALSE,
+          stringsAsFactors = FALSE
+        ),
+        selection = "single",
+        rownames  = FALSE,
+        options   = list(pageLength = 25, order = list(list(4, "desc")), scrollX = TRUE)
+      )
+    })
+
+    selected_saved_plot <- reactive({
+      df  = saved_plots()
+      row = input$saved_plots_table_rows_selected
+      if(is.null(df) || length(row) != 1) return(NULL)
+      df[row, , drop = FALSE]
+    })
+
+    ## the selected row, or NULL plus a warning when there is nothing to act on
+    require_saved_plot <- function(owned_only = FALSE){
+      sel = selected_saved_plot()
+      if(is.null(sel)){
+        showNotification("Select a saved plot first.", type = "warning")
+        return(NULL)
+      }
+      if(owned_only && !identical(sel$user, user_name())){
+        showNotification("This plot belongs to another user, make a duplicate instead.", type = "warning")
+        return(NULL)
+      }
+      sel
+    }
+
+    observeEvent(input$saved_plot_refresh, {
+      bookmark_refresh(isolate(bookmark_refresh()) + 1L)
+    })
+
+    observeEvent(input$saved_plot_open, {
+      sel = require_saved_plot()
+      if(is.null(sel)) return()
+      ## restoring happens while the page is built, so the app is opened again with the id
+      session$sendCustomMessage("siq_open_saved_plot", sel$id)
+    })
+
+    observeEvent(input$saved_plot_rename, {
+      sel = require_saved_plot(owned_only = TRUE)
+      if(is.null(sel)) return()
+      showModal(modalDialog(
+        title = "Rename saved plot",
+        textInput("saved_plot_new_name", "Name:", value = sel$name),
+        footer = tagList(modalButton("Cancel"), actionButton("saved_plot_rename_confirm", "Rename")),
+        easyClose = TRUE
+      ))
+    })
+
+    observeEvent(input$saved_plot_rename_confirm, {
+      sel  = selected_saved_plot()
+      name = input$saved_plot_new_name
+      removeModal()
+      if(is.null(sel) || is.null(name) || !nzchar(trimws(name))) return()
+      if(!identical(sel$user, user_name())) return()
+      rename_bookmark(sel$id, trimws(name))
+      bookmark_refresh(isolate(bookmark_refresh()) + 1L)
+    })
+
+    observeEvent(input$saved_plot_duplicate, {
+      sel = require_saved_plot()
+      if(is.null(sel)) return()
+      duplicate_bookmark(sel$id, paste0(sel$name, " (copy)"), user_name())
+      bookmark_refresh(isolate(bookmark_refresh()) + 1L)
+    })
+
+    observeEvent(input$saved_plot_delete, {
+      sel = require_saved_plot(owned_only = TRUE)
+      if(is.null(sel)) return()
+      showModal(modalDialog(
+        title = "Delete saved plot",
+        paste0("Delete '", sel$name, "'? This cannot be undone."),
+        footer = tagList(modalButton("Cancel"),
+                         actionButton("saved_plot_delete_confirm", "Delete", class = "btn-danger")),
+        easyClose = TRUE
+      ))
+    })
+
+    observeEvent(input$saved_plot_delete_confirm, {
+      sel = selected_saved_plot()
+      removeModal()
+      if(is.null(sel) || !identical(sel$user, user_name())) return()
+      delete_bookmark(sel$id)
+      bookmark_refresh(isolate(bookmark_refresh()) + 1L)
+    })
+  }
   
   ## event types: label and Classical colour. A new type in the data that is not listed here is
   ## still shown, with its own name as label and a colour from typeFallbackColors
@@ -1776,6 +2128,8 @@ server <- function(input, output, session) {
   # ── SIQ database tab ────────────────────────────────────────────────────────
 
   siq_db_loaded_data <- reactiveVal(NULL)
+  ## which samples were loaded (their output files and experiment names), for saved plots
+  siq_db_loaded_samples <- reactiveVal(NULL)
 
   ## reads everything the Database tab shows from the database file at 'path'
   siq_db_read <- function(path){
@@ -1894,11 +2248,16 @@ server <- function(input, output, session) {
     else paste(nSamples, "samples loaded as", nAliases, "Aliases (samples with the same label are pooled)")
   }
 
-  siq_db_set_loaded <- function(d){
+  ## samples: the rows the data was loaded from; restoring: TRUE when a saved plot loads them
+  siq_db_set_loaded <- function(d, samples = NULL, restoring = FALSE){
     if(is.null(d)){
       showNotification("No data loaded.", type = "error")
       return()
     }
+    if(!restoring) forget_restore()
+    keep <- intersect(c("sample_pk", "sample_id", "output_path", "experiment", "label", "replicate", "sample_name"),
+                      colnames(samples))
+    siq_db_loaded_samples(if(is.null(samples)) NULL else as.data.frame(samples)[, keep, drop = FALSE])
     siq_db_loaded_data(d)
     updateRadioButtons(session, "data_input", selected = 6)
     showNotification(paste0(siq_db_loaded_text(d), ". Switch to any plot tab to explore."), type = "message")
@@ -2061,7 +2420,7 @@ server <- function(input, output, session) {
         showNotification(siq_shared_labels_text(shared, length(unique(samples$label[!is.na(samples$label) & samples$label != ""]))),
                          type = "warning", duration = 15)
       }
-      siq_db_set_loaded(siq_db_load_files(samples))
+      siq_db_set_loaded(siq_db_load_files(samples), samples)
     })
 
     output$siq_exp_load_status <- renderText({
@@ -2134,7 +2493,8 @@ server <- function(input, output, session) {
         showNotification("Select at least one row in the table first.", type = "warning")
         return()
       }
-      siq_db_set_loaded(siq_db_load_files(siq_db_filtered()[rows, ]))
+      samples <- siq_db_filtered()[rows, ]
+      siq_db_set_loaded(siq_db_load_files(samples), samples)
     })
 
     output$siq_db_load_status <- renderText({
@@ -2152,6 +2512,16 @@ server <- function(input, output, session) {
     apply_single_target(loaded_data(), input$singleTarget)
   })
 
+  ## the uploaded file: a new upload, or the one that came with a saved plot
+  upload_file <- reactive({
+    if(!is.null(input$file1)) return(input$file1)
+    restored_upload()
+  })
+  observeEvent(input$file1, {
+    restored_upload(NULL)
+    forget_restore()
+  })
+
   loaded_data <- reactive({
     req(input$data_input)
     if(input$data_input == 1){
@@ -2159,7 +2529,7 @@ server <- function(input, output, session) {
     }
     ##upload a file
     else if(input$data_input == 2){
-      fileNameXLS = input$file1
+      fileNameXLS = upload_file()
       req(fileNameXLS)
       if(grepl('xlsx$', fileNameXLS$datapath)){
         sheets = excel_sheets(fileNameXLS$datapath)
@@ -2418,7 +2788,7 @@ server <- function(input, output, session) {
     if(input$data_input == 1){
       fileNameXLS = exampleExcel
     }else{
-      fileNameXLS = input$file1$datapath
+      fileNameXLS = upload_file()$datapath
     }
     if(!is.null(fileNameXLS)){
       if(grepl('xlsx$', fileNameXLS)){
@@ -2792,7 +3162,7 @@ server <- function(input, output, session) {
       DT::formatSignif(fraction_col, 4)
   })
 
-  output$exportDiversity = downloadHandler(
+  output$exportDiversity = pdf_download_handler(
     filename = function() {export_filename("plotsDiversity.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$diversity)){
@@ -2928,7 +3298,7 @@ server <- function(input, output, session) {
     heatmap_end_control_choices(choices)
     selected = intersect(isolate(input$HeatmapEnds_controls), choices)
     if(length(selected) == 0) selected = default_controls(choices)
-    updatePickerInput(session, "HeatmapEnds_controls", choices = choices, selected = selected)
+    updatePickerInput(session, "HeatmapEnds_controls", choices = choices, selected = restore_selection("HeatmapEnds_controls", choices, selected))
   })
 
   ##what HeatmapEnds shows: the fractions, or their difference from the control rows
@@ -4191,7 +4561,7 @@ server <- function(input, output, session) {
     plot
   })
   
-  output$exportheatmapEnd = downloadHandler(
+  output$exportheatmapEnd = pdf_download_handler(
     filename = function() {export_filename("plotsHeatmapEnds.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$heatmapEnds)){
@@ -4203,7 +4573,7 @@ server <- function(input, output, session) {
     }
   )
   
-  output$exportSizeDiff = downloadHandler(
+  output$exportSizeDiff = pdf_download_handler(
     filename = function() {export_filename("plotsSizeDiff.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$sizeDiffs)){
@@ -4212,7 +4582,7 @@ server <- function(input, output, session) {
       }
     }
   )
-  output$exportSNVs = downloadHandler(
+  output$exportSNVs = pdf_download_handler(
     filename = function() {export_filename("plotsSNVs.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$snvs)){
@@ -4228,7 +4598,7 @@ server <- function(input, output, session) {
       }
     }
   )
-  output$exportTarget = downloadHandler(
+  output$exportTarget = pdf_download_handler(
     filename = function() {export_filename("plotsTarget.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$target)){
@@ -4242,7 +4612,7 @@ server <- function(input, output, session) {
   )
   
   
-  output$exportSize = downloadHandler(
+  output$exportSize = pdf_download_handler(
     filename = function() {export_filename("plotsSize.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$size)){
@@ -4253,7 +4623,7 @@ server <- function(input, output, session) {
       }
     }
   )
-  output$exportType = downloadHandler(
+  output$exportType = pdf_download_handler(
     filename = function() {export_filename("plotsType.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$types)){
@@ -4261,7 +4631,7 @@ server <- function(input, output, session) {
       }
     }
   )
-  output$exportOutcome = downloadHandler(
+  output$exportOutcome = pdf_download_handler(
     filename = function() {export_filename("plotsOutcome.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$outcomeHeatmap)){
@@ -4277,7 +4647,7 @@ server <- function(input, output, session) {
     }
   )
   
-  output$exportHom = downloadHandler(
+  output$exportHom = pdf_download_handler(
     filename = function() {export_filename("plotsHom.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$homs)){
@@ -4286,7 +4656,7 @@ server <- function(input, output, session) {
     }
   )
   
-  output$export1bpInsertion = downloadHandler(
+  output$export1bpInsertion = pdf_download_handler(
     filename = function() {export_filename("plots1bpInsertion.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$plot1bpInsertion)){
@@ -4295,7 +4665,7 @@ server <- function(input, output, session) {
     }
   )
   
-  output$export = downloadHandler(
+  output$export = pdf_download_handler(
     filename = function() {export_filename("plotsTornado.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$tornados)){
@@ -4308,7 +4678,7 @@ server <- function(input, output, session) {
       }
     }
   )
-  output$exportAlleles = downloadHandler(
+  output$exportAlleles = pdf_download_handler(
     filename = function() {export_filename("plotsAlleles.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$alleles)){
@@ -4320,7 +4690,7 @@ server <- function(input, output, session) {
     }
   )
   
-  output$exportTI = downloadHandler(
+  output$exportTI = pdf_download_handler(
     filename = function() {export_filename("plotsTornadoTI.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$tornadoTI)){
@@ -4334,7 +4704,7 @@ server <- function(input, output, session) {
     }
   )
   
-  output$exportSampleInfo = downloadHandler(
+  output$exportSampleInfo = pdf_download_handler(
     filename = function() {export_filename("SIQ_SampleInfo.pdf")},
     content = function(file) {
       if(!is.null(plotsForDownload$samples)){
@@ -4792,7 +5162,7 @@ server <- function(input, output, session) {
     ## to plot at least something if the stats df is not present
     if(is.null(in_stat())){
       ##sample information is only stored in the 'Information' sheet of SIQ .xlsx files
-      if(input$data_input == 2 && !is.null(input$file1$name) && grepl("\\.txt$", input$file1$name, ignore.case = TRUE)){
+      if(input$data_input == 2 && !is.null(upload_file()$name) && grepl("\\.txt$", upload_file()$name, ignore.case = TRUE)){
         plotsForDownload$samples = NULL
         return(as_ggplot(text_grob("Sample information is not available for .txt files.\nUpload the SIQ .xlsx file (with an 'Information' sheet) to see this.", size = 15)))
       }
@@ -4957,7 +5327,7 @@ server <- function(input, output, session) {
       subjectsBeforeSingle(NULL)
     }
     print("updatePickerInput Subject")
-    updatePickerInput(session, "Subject", choices = choices, selected = selected )
+    updatePickerInput(session, "Subject", choices = choices, selected = restore_selection("Subject", choices, selected))
   })
   
   observe({
@@ -4991,6 +5361,7 @@ server <- function(input, output, session) {
       prev = isolate(input$AliasColumn)
       aliasSelected = if(!is.null(prev) && prev %in% colNamesChar) prev else "Alias"
     }
+    aliasSelected = restore_selection("AliasColumn", colNamesChar, aliasSelected)
     updateSelectInput(session, "AliasColumn", choices = colNamesChar, selected = aliasSelected)
 
     ## GroupColumn choices and default (computed from aliasSelected, not from
@@ -5006,9 +5377,11 @@ server <- function(input, output, session) {
       prev = isolate(input$GroupColumn)
       groupSelected = if(!is.null(prev) && prev %in% validGroupCols) prev else "-"
     }
+    groupSelected = restore_selection("GroupColumn", validGroupCols, groupSelected)
     updateSelectInput(session, "GroupColumn", choices = validGroupCols, selected = groupSelected)
 
-    if(isMusicScreen){
+    ## a saved plot brings its own palette
+    if(isMusicScreen && !isolate(restoring())){
       updateRadioButtons(session, "colorPalette", selected = "Beach")
       showNotification(
         tags$span(icon("dna"), " MUSIC screen output detected — Sample column set to Barcode_And_Replicate, Grouping set to Barcode, palette set to Beach."),
@@ -5032,11 +5405,12 @@ server <- function(input, output, session) {
     ])
     g = isolate(if(is.null(input$GroupColumn)) "-" else input$GroupColumn)
     musicGroup = findColumn(validGroupCols, "barcode")
-    if(isMusicScreen && tolower(input$AliasColumn) == "barcode_and_replicate" && !is.na(musicGroup)){
+    if(isMusicScreen && !isolate(restoring()) && tolower(input$AliasColumn) == "barcode_and_replicate" && !is.na(musicGroup)){
       groupSelected = musicGroup
     } else {
       groupSelected = if(g %in% validGroupCols) g else "-"
     }
+    groupSelected = restore_selection("GroupColumn", validGroupCols, groupSelected)
     updateSelectInput(session, "GroupColumn",
                       choices  = validGroupCols,
                       selected = groupSelected)
@@ -5048,7 +5422,7 @@ server <- function(input, output, session) {
       if(debug){
         print("updatePickerInput Types observeEvent")
       }
-      updatePickerInput(session, "Types", choices = rv$types, selected = rv$types) 
+      updatePickerInput(session, "Types", choices = rv$types, selected = restore_selection("Types", rv$types, rv$types))
     }
   )
   
@@ -5077,7 +5451,7 @@ server <- function(input, output, session) {
       print("updatePickerInput alleleTopOutcomesSample")
     }
     el = filter_in_data() %>% select(Alias) %>% distinct()
-    updatePickerInput(session, "alleleTopOutcomesSample", choices = el$Alias )
+    updatePickerInput(session, "alleleTopOutcomesSample", choices = el$Alias, selected = restore_selection("alleleTopOutcomesSample", el$Alias, NULL))
     
   })
   
@@ -5089,7 +5463,7 @@ server <- function(input, output, session) {
     keepColumns = c("countEvents","fraction","Alias", "Subject", "leftFlank","del","rightFlank","insertion", "Type",
                     "delRelativeStart", "delRelativeEnd", "delSize","insSize")
     cols = colnames(filter_in_data())
-    updatePickerInput(session, "tableColumn", choices = cols, selected = keepColumns)
+    updatePickerInput(session, "tableColumn", choices = cols, selected = restore_selection("tableColumn", cols, keepColumns))
   })
   
   output$minEvents <- renderUI({
@@ -5103,7 +5477,7 @@ server <- function(input, output, session) {
       inputId = "minEvents",
       label = "Minimum number of reads for Alias to be shown:", 
       choices = choices,
-      selected = c(1),
+      selected = restore_selection("minEvents", choices, c(1)),
       grid = TRUE
     )
   })
@@ -5184,7 +5558,7 @@ server <- function(input, output, session) {
       ##this does not contain the samples that have 0 reads anymore
       ##which may be an issue for the SampleInfo tab
       #print("updatePickerInput Aliases")
-      updatePickerInput(session, "Aliases", choices = aliases, selected = selected)
+      updatePickerInput(session, "Aliases", choices = aliases, selected = restore_selection("Aliases", aliases, selected))
       #updatePickerInput(session, "Aliases", choices = aliases)
     }
   )
@@ -5193,21 +5567,21 @@ server <- function(input, output, session) {
     req(input$Aliases)
     ##for testing
     controls = input$Aliases[grepl("wild-type",input$Aliases)]
-    updatePickerInput(session, "controls", choices = input$Aliases, selected = controls)
+    updatePickerInput(session, "controls", choices = input$Aliases, selected = restore_selection("controls", input$Aliases, controls))
   })
   
   observe({
     req(input$Types)
     choices = c(input$Types,"mean_homology_deletion","mean_homology_TD")
-    updatePickerInput(session, "controlsX", choices = choices)
-    updatePickerInput(session, "controlsY", choices = choices, selected = choices[1])
+    updatePickerInput(session, "controlsX", choices = choices, selected = restore_selection("controlsX", choices, NULL))
+    updatePickerInput(session, "controlsY", choices = choices, selected = restore_selection("controlsY", choices, choices[1]))
   })
   
   observe({
     req(in_data())
     df = in_data()
-    updatePickerInput(session, "genotype", choices = colnames(df), selected = "Gene")
-    updatePickerInput(session, "dose", choices = colnames(df), selected = "Gene")
+    updatePickerInput(session, "genotype", choices = colnames(df), selected = restore_selection("genotype", colnames(df), "Gene"))
+    updatePickerInput(session, "dose", choices = colnames(df), selected = restore_selection("dose", colnames(df), "Gene"))
   })
   
   
@@ -5217,6 +5591,8 @@ server <- function(input, output, session) {
     colours <- list()
     ##switching the palette redraws the pickers with its colours (replacing picked colours)
     hardCodedTypes = hardcodedTypesDFnonreactive(input$colorPalette, extraTypes())
+    ## a saved plot brings its own colours, until another palette is chosen
+    saved_colours = isolate(restored_colours())
     for(colour in hardCodedTypes$Type){
       #print(paste0(colour," ",colourCode[[colour]]))
       ##TODO: ensure that this is done properly when adding types
@@ -5231,7 +5607,7 @@ server <- function(input, output, session) {
       colours[[colour]]<- colourInput(
         paste0(colour,"Picker"),
         colour,
-        value = hardCodedTypes$Color[hardCodedTypes$Type==colour],
+        value = if(is.null(saved_colours[[paste0(colour, "Picker")]])) hardCodedTypes$Color[hardCodedTypes$Type==colour] else saved_colours[[paste0(colour, "Picker")]],
         showColour = "background",
         palette = palette
       )
@@ -6532,7 +6908,7 @@ server <- function(input, output, session) {
     aliases = input$Aliases
     
     ##reading out this value should not trigger redrawing of this UI element, so isolate
-    current_order <- isolate(input$multiGroupOrder)
+    current_order <- restore_selection("multiGroupOrder", aliases, isolate(input$multiGroupOrder))
     
     # Preserve order from current input if available
     if (!is.null(current_order)) {
@@ -6581,7 +6957,7 @@ server <- function(input, output, session) {
     groups <- sort(unique(el[[input$GroupColumn]]))
     
     # get previous order WITHOUT triggering re-render
-    current_order <- isolate(input$multiGroupReplicateOrder)
+    current_order <- restore_selection("multiGroupReplicateOrder", groups, isolate(input$multiGroupReplicateOrder))
     
     # reconcile previous order with current data
     if (!is.null(current_order)) {
@@ -6609,6 +6985,7 @@ server <- function(input, output, session) {
     req(input$Types)
     #print(input$Types)
     labels = hardcodedTypesDF()$Text[hardcodedTypesDF()$Type %in% input$Types]
+    labels = restore_selection("order", labels, labels)
     dropdown(
       tags$h3("Sort Types"),
       bucket_list(
