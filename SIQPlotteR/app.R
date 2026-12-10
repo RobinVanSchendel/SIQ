@@ -1798,7 +1798,13 @@ server <- function(input, output, session) {
     ## runs before any output is drawn
     onRestore(function(state){
       ids = intersect(names(state$input), BOOKMARK_MANUAL_RESTORE)
-      pending_restore(state$input[ids])
+      pending = state$input[ids]
+      ## the read count slider has its numbers written out in full (also for older saves)
+      if(!is.null(pending$minEvents)){
+        n = suppressWarnings(as.numeric(pending$minEvents))
+        pending$minEvents = if(is.na(n)) NULL else format(n, scientific = FALSE, trim = TRUE)
+      }
+      pending_restore(pending)
       restored_colours(state$input[grepl("Picker$", names(state$input))])
       restoring(TRUE)
       upload = state$values$upload
@@ -2122,7 +2128,8 @@ server <- function(input, output, session) {
   }) %>% debounce(1000)
   
   d_minEvents <- reactive({
-    input$minEvents
+    ## a number, also when the slider sends its choice as text
+    as.numeric(input$minEvents)
   }) %>% debounce(500)
   
   # ── SIQ database tab ────────────────────────────────────────────────────────
@@ -5472,12 +5479,17 @@ server <- function(input, output, session) {
     #testDF = df %>% group_by(Alias) %>% dplyr::count(wt=countEvents)
     #maxSize = max(testDF$n)
     maxNr = 6
-    choices = c(0,1,10,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10^(4:maxNr))
+    ## written out in full: as numbers 10^5 and 10^6 become "1e+05" and "1e+06", which a saved
+    ## value (100000) does not match, so restoring such a saved plot failed
+    choices = format(c(0,1,10,100,1000,2000,3000,4000,5000,6000,7000,8000,9000,10^(4:maxNr)), scientific = FALSE, trim = TRUE)
+    ## a saved plot: take the saved value away from the widget, which restores it by itself and
+    ## stops at a value that is not one of its choices; restore_selection gives it instead
+    restoreInput("minEvents", NULL)
     sliderTextInput(
       inputId = "minEvents",
       label = "Minimum number of reads for Alias to be shown:", 
       choices = choices,
-      selected = restore_selection("minEvents", choices, c(1)),
+      selected = restore_selection("minEvents", choices, "1"),
       grid = TRUE
     )
   })
