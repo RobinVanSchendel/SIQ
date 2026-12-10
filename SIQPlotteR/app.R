@@ -677,6 +677,8 @@ ui <- function(request) fluidPage(
         fileInput("file1",
                   "Select Excel or tab-separated File:",
                   accept=c(".xlsx",".txt")),
+        ## the file of an opened saved plot, which the upload box does not show
+        uiOutput("restored_upload_note")
       ),
       radioButtons(
         "keepOverlap",
@@ -2527,6 +2529,12 @@ server <- function(input, output, session) {
   observeEvent(input$file1, {
     restored_upload(NULL)
     forget_restore()
+  })
+  output$restored_upload_note <- renderUI({
+    f = restored_upload()
+    if(is.null(f) || !is.null(input$file1)) return(NULL)
+    p(icon("bookmark"), " Using the file of the saved plot: ", strong(f$name),
+      style = "margin-top: -10px; font-size: 90%;")
   })
 
   loaded_data <- reactive({
