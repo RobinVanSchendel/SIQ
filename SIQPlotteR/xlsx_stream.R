@@ -4,10 +4,18 @@
 ## .xlsx (a zip file), and it can be ten times larger than the .xlsx: the rawData sheet of a
 ## 106 MB export was 1 GB of XML, and readxl needed 11 GB to read it, which crashed the server.
 ## read_xlsx_streaming() reads the sheet in pieces straight from the zip file and keeps only
-## the values. read_excel_sheet() uses it for large sheets and readxl for all others.
+## the values. read_excel_sheet() uses it for large Excel files and readxl for all others.
 
-## sheets with more XML than this (in bytes) are read in pieces
+## sheets of Excel files larger than this (in bytes) are read in pieces; smaller files are read
+## with readxl, which is faster but needs about ten times the size of the sheet's XML in memory
+## (that needs enough memory or swap on the server)
 XLSX_STREAMING_FROM = 150e6
+
+## whether the sheets of this Excel file are read in pieces
+xlsx_read_in_pieces <- function(path, from = XLSX_STREAMING_FROM){
+  size = file.size(path)
+  !is.na(size) && size > from
+}
 
 ## the file inside the .xlsx that holds the sheet with this name
 xlsx_sheet_entry <- function(path, sheet){
@@ -34,12 +42,13 @@ xlsx_sheet_size <- function(path, sheet){
   }, error = function(e) NA_real_)
 }
 
-## readxl for normal sheets, read_xlsx_streaming for very large ones. progress (optional) is
-## called with the part read so far (0 to 1) while a large sheet is read
+## readxl for normal Excel files, read_xlsx_streaming for very large ones. progress (optional) is
+## called with the part read so far (0 to 1) while a sheet is read in pieces
 read_excel_sheet <- function(path, sheet, guess_max = 100000, progress = NULL){
-  size = xlsx_sheet_size(path, sheet)
-  if(!is.na(size) && size > XLSX_STREAMING_FROM){
-    message("Excel sheet ", sheet, " has ", round(size / 1e6), " MB of XML, reading it in pieces")
+  if(xlsx_read_in_pieces(path)){
+    size = xlsx_sheet_size(path, sheet)
+    message("Excel file of ", round(file.size(path) / 1e6), " MB: reading sheet ", sheet, " (",
+            round(size / 1e6), " MB of XML) in pieces")
     return(read_xlsx_streaming(path, sheet, progress = progress, size = size))
   }
   readxl::read_excel(path, sheet = sheet, guess_max = guess_max)

@@ -2557,7 +2557,7 @@ server <- function(input, output, session) {
         if("rawData" %in% sheets){
           sheet = "rawData"
         }
-        ## a very large sheet is read in pieces (see xlsx_stream.R): readxl would need about ten
+        ## an Excel file over 150 MB is read in pieces (see xlsx_stream.R): readxl would need about ten
         ## times the size of the sheet's XML in memory
         el = withProgress(message = "Reading the Excel file", value = 0, {
           read_excel_sheet(fileNameXLS$datapath, sheet, guess_max = 100000,

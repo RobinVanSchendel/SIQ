@@ -74,10 +74,14 @@ test_that("a sheet read in pieces equals what readxl reads", {
   }
 })
 
-test_that("only very large sheets are read in pieces", {
+test_that("only Excel files over 150 MB are read in pieces", {
   f <- file.path(dirname(app_path()), "data", "20220609_220725_SIQ.xlsx")
   skip_if_not(file.exists(f), "example data not found")
   expect_equal(xlsx_sheet_entry(f, "rawData"), "xl/worksheets/sheet1.xml")
-  expect_true(xlsx_sheet_size(f, "rawData") < XLSX_STREAMING_FROM)
+  expect_true(xlsx_sheet_size(f, "rawData") > 0)
   expect_true(is.na(xlsx_sheet_size(f, "no such sheet")))
+  expect_equal(XLSX_STREAMING_FROM, 150e6)
+  expect_false(xlsx_read_in_pieces(f))
+  expect_false(xlsx_read_in_pieces(tempfile()))
+  expect_true(xlsx_read_in_pieces(f, from = file.size(f) - 1))
 })
