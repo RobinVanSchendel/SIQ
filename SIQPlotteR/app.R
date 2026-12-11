@@ -63,6 +63,10 @@ if(!require(ggpubr)){
   install.packages("ggpubr", repos = "https://mirror.lyrahosting.com/CRAN/")
   library(ggpubr)
 }
+## used (as stringi::) to read large Excel sheets, see xlsx_stream.R
+if(!requireNamespace("stringi", quietly = TRUE)){
+  install.packages("stringi", repos = "https://mirror.lyrahosting.com/CRAN/")
+}
 if(!require(ggrepel)){
   install.packages("ggrepel", repos = "https://mirror.lyrahosting.com/CRAN/")
   library(ggrepel)
@@ -109,6 +113,7 @@ if(!require(RSQLite)){
 #}
 
 source("saved_views.R")
+source("xlsx_stream.R")
 
 ## SIQPlotteR is released together with SIQ, so it reports SIQ's version. The VERSION file is
 ## generated from siq.version in SIQ/pom.xml by the Maven build (the server only receives this folder).
@@ -2552,7 +2557,12 @@ server <- function(input, output, session) {
         if("rawData" %in% sheets){
           sheet = "rawData"
         }
-        el = read_excel(fileNameXLS$datapath, sheet = sheet, guess_max = 100000)
+        ## a very large sheet is read in pieces (see xlsx_stream.R): readxl would need about ten
+        ## times the size of the sheet's XML in memory
+        el = withProgress(message = "Reading the Excel file", value = 0, {
+          read_excel_sheet(fileNameXLS$datapath, sheet, guess_max = 100000,
+                           progress = function(p) setProgress(p, detail = paste0(round(100 * p), "%")))
+        })
       }
       else{
         ## <200Mb
