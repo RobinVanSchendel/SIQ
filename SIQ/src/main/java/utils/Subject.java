@@ -1,6 +1,7 @@
 package utils;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 
 import org.biojavax.bio.seq.RichSequence;
 
@@ -26,6 +27,8 @@ public class Subject {
 	private boolean exitOnError = false;
 	private ArrayList<RichSequence> hdrList;
 	private ArrayList<CompareSequence> hdrListCS;
+	private HashMap<String, CompareSequence> hdrIndex; // (del|insertion) -> CompareSequence
+	private java.util.HashSet<String> hdrSeqSet;       // upper-case sequences already in hdrList
 	private KMERLocation kmerl;
 	//for testing it is now true
 	private boolean isLongRead = false;
@@ -391,42 +394,27 @@ public class Subject {
 	 * @param hdr the RichSequence object to add, only unique sequences are added
 	 */
 	public void addHDR(RichSequence hdr) {
-		//check for null
 		if(this.hdrList == null) {
 			hdrList = new ArrayList<RichSequence>();
+			hdrSeqSet = new java.util.HashSet<String>();
 		}
-		//check for errors
-		boolean error = false;
-		
-		//the leftPrimer needs to be present in the HDR sequence
-		//yes, but for PacBio/ONT there is not necessarily a leftPrimer
-		//warn only: HDR templates that don't extend to the primer sites should still be valid
-		if(leftPrimer != null) {
-			if(hdr.seqString().toUpperCase().indexOf(leftPrimer)<0) {
-				System.err.println("HDR warning, left primer is not present in HDR sequence: "+hdr.getName()+" "+this.getLeftPrimer() +" "+hdr.seqString().toUpperCase().indexOf(leftPrimer));
-			}
+		String seq = hdr.seqString().toUpperCase();
+
+		// Fix 1: O(1) duplicate check via HashSet instead of O(n) scan
+		if(hdrSeqSet.contains(seq)) {
+			System.err.println("Error while adding HDR sequence: sequence already exists in the HDR list "+hdr.getName());
+			return;
 		}
-		//the rightPrimer needs to be present in the HDR sequence
-		//yes, but for PacBio/ONT there is not necessarily a rightPrimer
-		//warn only: HDR templates that don't extend to the primer sites should still be valid
-		if(rightPrimer != null) {
-			if(hdr.seqString().toUpperCase().indexOf(rightPrimer)<0) {
-				System.err.println("HDR warning, right primer is not present in HDR sequence: "+hdr.getName()+" "+this.getRightPrimer() +" "+hdr.seqString().toUpperCase().indexOf(rightPrimer));
-			}
+
+		if(leftPrimer != null && seq.indexOf(leftPrimer) < 0) {
+			System.err.println("HDR warning, left primer is not present in HDR sequence: "+hdr.getName()+" "+this.getLeftPrimer()+" "+seq.indexOf(leftPrimer));
 		}
-		
-		//check if it is unique
-		for(RichSequence r: hdrList) {
-			if(r.seqString().toUpperCase().contentEquals(hdr.seqString().toUpperCase())) {
-				System.err.println("Error while adding HDR sequence: sequence already exists in the HDR list "+hdr.getName());
-				error = true;
-			}
+		if(rightPrimer != null && seq.indexOf(rightPrimer) < 0) {
+			System.err.println("HDR warning, right primer is not present in HDR sequence: "+hdr.getName()+" "+this.getRightPrimer()+" "+seq.indexOf(rightPrimer));
 		}
-		
-		//add if no error
-		if(!error) {
-			hdrList.add(hdr);
-		}
+
+		hdrSeqSet.add(seq);
+		hdrList.add(hdr);
 	}
 	/** This method is there to retrieve the HDR event that this CompareSequence matches to.
 	 *  HDR events are unique, so as soon as a match is found it is returned
@@ -439,35 +427,33 @@ public class Subject {
 		}
 		//make HDR CompareSequence objects, this is only done once
 		if(hdrListCS == null) {
-			//initialize
 			hdrListCS = new ArrayList<CompareSequence>();
+			hdrIndex   = new HashMap<String, CompareSequence>();
 			for(RichSequence hdr: this.hdrList) {
-				//create a CompareSequence object, be sure to save the HDR name
-				//bug as RichSequence will return lowercase DNA, so make it uppercase
-				//set the name of the HDR event, no spaces allowed!
 				String hdrName = hdr.getName().replaceAll(" ", "_");
-				CompareSequence hdrCS = new CompareSequence(this,hdr.seqString().toUpperCase(),null, null, true, hdrName);
+				// Fix 2: HDR templates are known-orientation — skip reverse-complement check
+				CompareSequence hdrCS = new CompareSequence(this, hdr.seqString().toUpperCase(), null, null, false, hdrName);
 				hdrCS.determineFlankPositions(false);
-				//add to list
 				hdrListCS.add(hdrCS);
+				// Fix 4: index by (del|insertion) for O(1) lookup per read
+				String key = hdrCS.getDel() + "\0" + hdrCS.getInsertion();
+				hdrIndex.put(key, hdrCS);
 			}
 		}
-		//if there are HDR events, start matching
-		if(hdrListCS !=null) {
-			//iterate HDR events
+		// Fix 4: O(1) primary lookup
+		String key = cs.getDel() + "\0" + cs.getInsertion();
+		CompareSequence hit = hdrIndex.get(key);
+		if(hit != null) {
+			return hit;
+		}
+		// Fallback: query-containment check for reads missing the right flank
+		if(cs.getLeftFlank(0) != null && (cs.getRightFlank(0) == null || cs.getRightFlank(0).length() == 0)) {
 			for(CompareSequence hdr: this.hdrListCS) {
-				if(hdr.getDel().contentEquals(cs.getDel()) && hdr.getInsertion().contentEquals(cs.getInsertion())) {
+				if(hdr.getQuery().contains(cs.getQuery()) || cs.getQuery().contains(hdr.getQuery())) {
 					return hdr;
 				}
-				//fallback for strange situation where the HDR is very close to the right end
-				if(cs.getLeftFlank(0) != null && ( cs.getRightFlank(0) == null || cs.getRightFlank(0).length()==0) ) {
-					if(hdr.getQuery().contains(cs.getQuery()) || cs.getQuery().contains(hdr.getQuery())) {
-						return hdr;
-					}
-				} 
 			}
 		}
-		//no match
 		return null;
 	}
 	public KMERLocation getKmerl() {
@@ -618,6 +604,9 @@ public class Subject {
 	}
 	public boolean hasHDR() {
 		return hdrList != null && hdrList.size()>0;
+	}
+	public java.util.List<RichSequence> getHDRList() {
+		return hdrList != null ? hdrList : new ArrayList<RichSequence>();
 	}
 	public String getLeftPrimer() {
 		return this.leftPrimer;
