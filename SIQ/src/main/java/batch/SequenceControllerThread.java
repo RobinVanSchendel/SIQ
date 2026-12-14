@@ -133,7 +133,15 @@ public class SequenceControllerThread implements Runnable{
 			sft.setFlash(flashExec,cpusForAssembly);
 			sft.setSemaphore(mySemaphore);
 			sft.setTinsDistance(tinsDistValue);
-			sft.setHDR(n.getHDR());
+			try {
+				sft.setHDR(n.getHDR());
+			} catch(IllegalStateException hdrErr) {
+				javax.swing.JOptionPane.showMessageDialog(GUI.guiFrame,
+					hdrErr.getMessage(),
+					"HDR file error — row skipped: " + n.getAlias(),
+					javax.swing.JOptionPane.ERROR_MESSAGE);
+				continue;
+			}
 			vThreads.add(sft);
 		}
 	}

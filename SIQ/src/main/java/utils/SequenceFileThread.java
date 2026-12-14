@@ -617,7 +617,7 @@ public class SequenceFileThread extends Thread {
 				else {
 					//System.out.println("incorrect "+checkReverse);
 					//if(cs.getBarcode().contentEquals("RVsg_mmPolq-2")) {
-					//System.out.println("incorrect\t"+cs.toStringOneLine("dum"));
+					//System.out.println("incorrect\t"+leftCorrect+"|"+rightCorrect+"\t"+cs.toStringOneLine("dum"));
 					//System.out.println(leftCorrect+"\t"+rightCorrect);
 					//}
 					//System.out.println("incorrect\t"+cs.toStringOneLine("dum"));
@@ -1111,14 +1111,18 @@ public class SequenceFileThread extends Thread {
 			try {
 				BufferedReader is = new BufferedReader(new FileReader(hdr));
 				RichSequenceIterator si = IOTools.readFastaDNA(is, null);
-				//add all HDR events here
 				while(si.hasNext()) {
 					subject.addHDR(si.nextRichSequence());
 				}
-				
 			} catch (FileNotFoundException | NoSuchElementException | BioException e) {
-				// TODO Auto-generated catch block
 				e.printStackTrace();
+			}
+			java.util.List<String> errors = subject.getHDRLoadErrors();
+			if(!errors.isEmpty()) {
+				throw new IllegalStateException(
+					"HDR file \"" + hdr.getName() + "\" contains " + errors.size() +
+					" invalid sequence(s) (primer not found). Fix or remove them before running.\n" +
+					String.join("\n", errors));
 			}
 		}
 	}

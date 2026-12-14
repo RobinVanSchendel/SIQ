@@ -29,6 +29,7 @@ public class Subject {
 	private ArrayList<CompareSequence> hdrListCS;
 	private HashMap<String, CompareSequence> hdrIndex; // (del|insertion) -> CompareSequence
 	private java.util.HashSet<String> hdrSeqSet;       // upper-case sequences already in hdrList
+	private ArrayList<String> hdrLoadErrors;           // primer-check failures collected during addHDR
 	private KMERLocation kmerl;
 	//for testing it is now true
 	private boolean isLongRead = false;
@@ -397,6 +398,7 @@ public class Subject {
 		if(this.hdrList == null) {
 			hdrList = new ArrayList<RichSequence>();
 			hdrSeqSet = new java.util.HashSet<String>();
+			hdrLoadErrors = new ArrayList<String>();
 		}
 		String seq = hdr.seqString().toUpperCase();
 
@@ -411,10 +413,16 @@ public class Subject {
 		}
 
 		if(leftPrimer != null && seq.indexOf(leftPrimer) < 0) {
-			System.err.println("HDR warning, left primer is not present in HDR sequence: "+hdr.getName()+" "+this.getLeftPrimer()+" "+seq.indexOf(leftPrimer));
+			String err = "HDR error: left primer not found in HDR sequence \"" + hdr.getName() + "\" — sequence may have adapter contamination or wrong orientation";
+			System.err.println(err);
+			hdrLoadErrors.add(err);
+			return;
 		}
 		if(rightPrimer != null && seq.indexOf(rightPrimer) < 0) {
-			System.err.println("HDR warning, right primer is not present in HDR sequence: "+hdr.getName()+" "+this.getRightPrimer()+" "+seq.indexOf(rightPrimer));
+			String err = "HDR error: right primer not found in HDR sequence \"" + hdr.getName() + "\" — sequence may be truncated or in wrong orientation";
+			System.err.println(err);
+			hdrLoadErrors.add(err);
+			return;
 		}
 
 		hdrSeqSet.add(seq);
@@ -439,8 +447,15 @@ public class Subject {
 				hdrCS.determineFlankPositions(false);
 				hdrListCS.add(hdrCS);
 				// Fix 4: index by (del|insertion) for O(1) lookup per read
-				String key = hdrCS.getDel() + "\0" + hdrCS.getInsertion();
-				hdrIndex.put(key, hdrCS);
+				// Skip WT-like templates (del="" insert="") — they can't be distinguished from WT reads
+				String hdrDel = hdrCS.getDel();
+				String hdrIns = hdrCS.getInsertion();
+				if(hdrDel.isEmpty() && hdrIns.isEmpty()) {
+					System.err.println("HDR warning: template computes no indel relative to reference (WT-like), not indexing: "+hdrName);
+				} else {
+					String key = hdrDel + "\0" + hdrIns;
+					hdrIndex.put(key, hdrCS);
+				}
 			}
 		}
 		// Fix 4: O(1) primary lookup
@@ -610,6 +625,10 @@ public class Subject {
 	}
 	public java.util.List<RichSequence> getHDRList() {
 		return hdrList != null ? hdrList : new ArrayList<RichSequence>();
+	}
+	/** Returns primer-check errors collected during addHDR calls, or an empty list if none. */
+	public java.util.List<String> getHDRLoadErrors() {
+		return hdrLoadErrors != null ? hdrLoadErrors : new ArrayList<String>();
 	}
 	public String getLeftPrimer() {
 		return this.leftPrimer;

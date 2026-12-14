@@ -108,15 +108,18 @@ public class SequenceController {
 		if(rsiHDR!=null && rsiHDR.hasNext()) {
 			while(rsiHDR.hasNext()) {
 				try {
-					//add all sequences to HDR
 					subjectObject.addHDR(rsiHDR.nextRichSequence());
 				} catch (NoSuchElementException e) {
-					// TODO Auto-generated catch block
 					e.printStackTrace();
 				} catch (BioException e) {
-					// TODO Auto-generated catch block
 					e.printStackTrace();
 				}
+			}
+			java.util.List<String> hdrErrors = subjectObject.getHDRLoadErrors();
+			if(!hdrErrors.isEmpty()) {
+				System.err.println("ERROR: HDR file contains " + hdrErrors.size() + " invalid sequence(s). Fix or remove them before running:");
+				for(String err: hdrErrors) System.err.println("  " + err);
+				System.exit(1);
 			}
 		}
 		
