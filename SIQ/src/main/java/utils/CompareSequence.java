@@ -380,6 +380,19 @@ public class CompareSequence {
 					}
 				}
 			}
+		} 
+		//Temporary situation for Marco to try to also add HDR events that lie very close to the right flank end
+		//20261001
+		else if(this.leftFlank != null && this.rightFlank.length() == 0){
+			CompareSequence hdrCs = this.subjectObject.getHDREvent(this);
+			if(hdrCs!=null) {
+				this.resetRemarks();
+				this.query = hdrCs.getQuery();
+				this.rightFlank = hdrCs.getRightFlank(0);
+				this.del = hdrCs.getDel();
+				this.insert = hdrCs.getInsertion();
+				this.setHDRName(hdrCs.getName());
+			}
 		}
 	}
 	public String getLeftFlank(int size){
@@ -884,11 +897,11 @@ public class CompareSequence {
 				}
 			}
 		}
-		if(this.getDel().length()== 0 && this.getInsertion().length() == 0){
-			return Type.WT;
-		}
-		else if(hdr != null) {
+		if(hdr != null) {
 			return Type.HDR;
+		}
+		else if(this.getDel().length()== 0 && this.getInsertion().length() == 0){
+			return Type.WT;
 		}
 		else if(this.getDel().length()== 1 && this.getInsertion().length() == 1){
 			return Type.SNV;
@@ -1436,6 +1449,9 @@ public class CompareSequence {
 			//ret.append(barcode).append(s);
 		//}
 		ret.append(getType()).append(s);
+		if(hdrName != null) {
+			ret.append(hdrName).append(s);
+		}
 		ret.append(getDelStart()).append(s);
 		ret.append(getDelEnd()).append(s);
 		ret.append(del).append(s);

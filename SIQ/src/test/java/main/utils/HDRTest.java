@@ -141,6 +141,40 @@ public class HDRTest {
         assertNotEquals(Type.HDR, cs.getType(), "No HDR match should be found for mismatched template");
     }
 
+    // --- template naming ---
+
+    private static final String HBB = "CAGGGCAGAGCCATCTATTGCTTACATTTGCTTCTGACACAACTGTGTTCACTAGCAACCTCAAACAGACACCATGGTGCACCTGACTCCTGAGGAGAAGTCTGCCGTTACTGCCCTGTGGGGCAAGGTGAACGTGGATGAAGTTGGTGGTGAGGCCCTGGGCAGGTTGGTATCAAGGTTACAAGACAGGTTTAAGGAGACCAATA";
+
+    private static String snp(String seq, int... positions) {
+        char[] c = seq.toCharArray();
+        for (int p : positions) c[p] = c[p] == 'A' ? 'G' : 'A';
+        return new String(c);
+    }
+
+    @Test
+    public void getHDREvent_identicalReadGetsItsOwnTemplateName() throws Exception {
+        Subject subj = new Subject(RichSequence.Tools.createRichSequence("ref", DNATools.createDNA(HBB)));
+        subj.setLeftFlank("TGGTGCACCTGACTCCTGAG", "GAGAAGTCTGCCGTTACTGC");
+        subj.setRightFlank("GAGAAGTCTGCCGTTACTGC");
+        subj.setLeftPrimer("GGCAGAGCCATCTATTGCTTA");
+        subj.setRightPrimer("TATTGGTCTCCTTAAACCTGTCTT");
+        // positions 26 and 181 lie next to the primers, where flank matching sees nothing
+        String[] names = {"a81", "a26_81", "a81_181", "a26"};
+        int[][] positions = {{81}, {26, 81}, {81, 181}, {26}};
+        for (int i = 0; i < names.length; i++) {
+            subj.addHDR(RichSequence.Tools.createRichSequence(names[i], DNATools.createDNA(snp(HBB, positions[i]))));
+        }
+        for (int i = 0; i < names.length; i++) {
+            CompareSequence cs = new CompareSequence(subj, snp(HBB, positions[i]).substring(3), null, "x", true, "read");
+            cs.determineFlankPositions(true);
+            assertEquals(Type.HDR, cs.getType(), names[i]);
+            assertEquals(names[i], subj.getHDREvent(cs).getName());
+        }
+        CompareSequence wt = new CompareSequence(subj, HBB.substring(3), null, "x", true, "read");
+        wt.determineFlankPositions(true);
+        assertEquals(Type.WT, wt.getType());
+    }
+
     private ArrayList<RichSequence> getHDRSequences(File f) {
         ArrayList<RichSequence> ret = new ArrayList<>();
 

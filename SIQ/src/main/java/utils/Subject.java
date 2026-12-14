@@ -27,7 +27,9 @@ public class Subject {
 	private boolean exitOnError = false;
 	private ArrayList<RichSequence> hdrList;
 	private ArrayList<CompareSequence> hdrListCS;
-	private HashMap<String, CompareSequence> hdrIndex; // (del|insertion) -> CompareSequence
+	private HashMap<String, CompareSequence> hdrIndex; // (position|del|insertion) -> CompareSequence
+	private boolean buildingHDRIndex;
+	private HashMap<String, CompareSequence> hdrExact; // primer-to-primer sequence -> CompareSequence
 	private java.util.HashSet<String> hdrSeqSet;       // upper-case sequences already in hdrList
 	private ArrayList<String> hdrLoadErrors;           // primer-check failures collected during addHDR
 	private KMERLocation kmerl;
@@ -412,17 +414,16 @@ public class Subject {
 			return;
 		}
 
-		if(leftPrimer != null && seq.indexOf(leftPrimer) < 0) {
-			String err = "HDR error: left primer not found in HDR sequence \"" + hdr.getName() + "\" — sequence may have adapter contamination or wrong orientation";
+		boolean noLeft = leftPrimer != null && seq.indexOf(leftPrimer) < 0;
+		boolean noRight = rightPrimer != null && seq.indexOf(rightPrimer) < 0;
+		if(noLeft && noRight) {
+			String err = "HDR error: neither primer found in HDR sequence \"" + hdr.getName() + "\"";
 			System.err.println(err);
 			hdrLoadErrors.add(err);
 			return;
 		}
-		if(rightPrimer != null && seq.indexOf(rightPrimer) < 0) {
-			String err = "HDR error: right primer not found in HDR sequence \"" + hdr.getName() + "\" — sequence may be truncated or in wrong orientation";
-			System.err.println(err);
-			hdrLoadErrors.add(err);
-			return;
+		if(noLeft || noRight) {
+			System.err.println("HDR warning: " + (noLeft ? "left" : "right") + " primer not found in HDR sequence: " + hdr.getName());
 		}
 
 		hdrSeqSet.add(seq);
@@ -437,42 +438,74 @@ public class Subject {
 		if(this.hdrList == null || hdrList.size() == 0) {
 			return null;
 		}
+		//templates are analysed like reads, so they must not be matched against the half-built index
+		if(buildingHDRIndex) {
+			return null;
+		}
 		//make HDR CompareSequence objects, this is only done once
 		if(hdrListCS == null) {
+			buildingHDRIndex = true;
 			hdrListCS = new ArrayList<CompareSequence>();
 			hdrIndex   = new HashMap<String, CompareSequence>();
+			hdrExact   = new HashMap<String, CompareSequence>();
+			String wtSegment = primerSegment(this.getString());
 			for(RichSequence hdr: this.hdrList) {
 				String hdrName = hdr.getName().replaceAll(" ", "_");
 				CompareSequence hdrCS = new CompareSequence(this, hdr.seqString().toUpperCase(), null, null, true, hdrName);
 				hdrCS.determineFlankPositions(false);
 				hdrListCS.add(hdrCS);
+				//taken from the query, which is already in reference orientation
+				String segment = primerSegment(hdrCS.getQuery());
+				if(!segment.equals(wtSegment)) {
+					hdrExact.putIfAbsent(segment, hdrCS);
+				}
 				// Fix 4: index by (del|insertion) for O(1) lookup per read
 				// Skip WT-like templates (del="" insert="") — they can't be distinguished from WT reads
 				String hdrDel = hdrCS.getDel();
 				String hdrIns = hdrCS.getInsertion();
 				if(hdrDel.isEmpty() && hdrIns.isEmpty()) {
-					System.err.println("HDR warning: template computes no indel relative to reference (WT-like), not indexing: "+hdrName);
+					System.err.println("HDR warning: flank matching sees no change in template, only identical reads can match it: "+hdrName);
 				} else {
-					String key = hdrDel + "\0" + hdrIns;
-					hdrIndex.put(key, hdrCS);
+					hdrIndex.putIfAbsent(hdrKey(hdrCS), hdrCS);
 				}
 			}
+			buildingHDRIndex = false;
 		}
 		// Fix 4: O(1) primary lookup
-		String key = cs.getDel() + "\0" + cs.getInsertion();
-		CompareSequence hit = hdrIndex.get(key);
+		//a read identical to a template between the primers wins over flank matching
+		CompareSequence hit = hdrExact.get(primerSegment(cs.getQuery()));
+		if(hit != null) {
+			return hit;
+		}
+		hit = hdrIndex.get(hdrKey(cs));
 		if(hit != null) {
 			return hit;
 		}
 		// Fallback: query-containment check for reads missing the right flank
 		if(cs.getLeftFlank(0) != null && (cs.getRightFlank(0) == null || cs.getRightFlank(0).length() == 0)) {
 			for(CompareSequence hdr: this.hdrListCS) {
+				if(hdr.getDel().isEmpty() && hdr.getInsertion().isEmpty()) continue; // skip WT-like
 				if(hdr.getQuery().contains(cs.getQuery()) || cs.getQuery().contains(hdr.getQuery())) {
 					return hdr;
 				}
 			}
 		}
 		return null;
+	}
+	private String primerSegment(String seq) {
+		if(leftPrimer == null || rightPrimer == null) {
+			return seq;
+		}
+		int start = seq.indexOf(leftPrimer);
+		int end = seq.lastIndexOf(rightPrimer);
+		if(start < 0 || end < start) {
+			return seq;
+		}
+		return seq.substring(start, end + rightPrimer.length());
+	}
+	//the same bases changed at another position is a different event
+	private static String hdrKey(CompareSequence cs) {
+		return cs.getDelStart() + "|" + cs.getDel() + "|" + cs.getInsertion();
 	}
 	public KMERLocation getKmerl() {
 		return kmerl;
