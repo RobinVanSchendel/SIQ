@@ -431,8 +431,7 @@ public class Subject {
 			hdrIndex   = new HashMap<String, CompareSequence>();
 			for(RichSequence hdr: this.hdrList) {
 				String hdrName = hdr.getName().replaceAll(" ", "_");
-				// Fix 2: HDR templates are known-orientation — skip reverse-complement check
-				CompareSequence hdrCS = new CompareSequence(this, hdr.seqString().toUpperCase(), null, null, false, hdrName);
+				CompareSequence hdrCS = new CompareSequence(this, hdr.seqString().toUpperCase(), null, null, true, hdrName);
 				hdrCS.determineFlankPositions(false);
 				hdrListCS.add(hdrCS);
 				// Fix 4: index by (del|insertion) for O(1) lookup per read
