@@ -405,6 +405,10 @@ public class Subject {
 			System.err.println("Error while adding HDR sequence: sequence already exists in the HDR list "+hdr.getName());
 			return;
 		}
+		if(this.getString() != null && this.getString().contains(seq)) {
+			System.err.println("HDR warning: sequence is identical to (or contained in) the WT reference — skipping: "+hdr.getName());
+			return;
+		}
 
 		if(leftPrimer != null && seq.indexOf(leftPrimer) < 0) {
 			System.err.println("HDR warning, left primer is not present in HDR sequence: "+hdr.getName()+" "+this.getLeftPrimer()+" "+seq.indexOf(leftPrimer));
